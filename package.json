@@ -1,0 +1,42 @@
+{
+  "name": "pi-odd",
+  "version": "0.1.0",
+  "description": "ODD (Organic Driven Development) orchestrator for the Pi coding agent: markdown task files as source of truth, clean-context subagents, guarded commits, optional Engram memory.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "odd",
+    "orchestrator"
+  ],
+  "files": [
+    "src",
+    "builtin-skills",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/host/pi/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "yaml": "^2.5.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@types/node": "^22.0.0",
+    "typebox": "*",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
