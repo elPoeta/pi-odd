@@ -29,7 +29,7 @@ import {
   unblockTask, unresolvedBlockers,
 } from '../../core/store'
 import {
-  BRIEF_EVIDENCE_LINES, KNOWN_SECTIONS, TASK_TYPES, appendLog, appendToSection, briefTask, checkItem, sectionNames, sectionProgress, serializeTask,
+  BRIEF_EVIDENCE_LINES, KNOWN_SECTIONS, TASK_TYPES, appendLog, getSection, appendToSection, briefTask, checkItem, sectionNames, sectionProgress, serializeTask,
   setNextStep, setSection, uncheckedItems, type TaskType,
 } from '../../core/task'
 import { OUTCOMES, advance, resolveInput, type Outcome } from '../../core/workflow'
@@ -139,6 +139,36 @@ export function createOddExtension(opts: OddOptions = {}) {
       if (event.toolName === 'subagent' && g.block_subagent_tool) return { block: true, reason: SUBAGENT_TOOL_REASON }
     })
 
+    // ------------------------------------------------------------------ driver: subagent phases are not optional
+
+    /** One nudge per (task, phase, loop, retry): bounded by the same limits as the workflow itself. */
+    const nudged = new Set<string>()
+    pi.on('agent_before_settle', async (event, ctx) => {
+      if (event.outcome !== 'completed' || !activeTask) return
+      const cwd = await oddProject(ctx)
+      if (!cwd) return
+      const cfg = await loadConfig(cwd, rootDir, true)
+      if (!cfg.guards.enabled || !cfg.guards.nudge_dispatch) return
+      try {
+        const task = await readTask(cwd, activeTask, rootDir)
+        const fm = task.frontmatter
+        if (fm.status !== 'in_progress' && fm.status !== 'todo') return
+        if (!cfg.dispatch[fm.phase] || (await unresolvedBlockers(cwd, task, rootDir)).length) return
+        const key = `${fm.id}|${fm.phase}|${fm.review_loops}|${fm.step_retries}`
+        if (nudged.has(key)) return
+        nudged.add(key)
+        return {
+          entries: [...event.entries, {
+            type: 'custom_message' as const,
+            customType: 'odd-nudge',
+            display: false,
+            content: `[odd] Task "${fm.id}" is in phase "${fm.phase}", which runs in a clean-context subagent. Call odd_dispatch with name "${fm.id}" now. Do not review or verify it yourself and do not stop here.`,
+          }],
+          continue: true,
+        }
+      } catch { /* the active task is gone: nothing to drive */ }
+    })
+
     // ------------------------------------------------------------------ commands (human only)
 
     const show = (ctx: ExtensionCommandContext, t: string, level: 'info' | 'warning' | 'error' = 'info') => {
@@ -233,7 +263,7 @@ export function createOddExtension(opts: OddOptions = {}) {
           parent: a.parent || undefined, blockedBy: a.blocked_by ? a.blocked_by.split(',') : undefined,
         }, rootDir)
         const hint = (await loadConfig(r.cwd, rootDir)).memory.enabled ? '\n\n[odd] Engram is enabled: call odd_memory_recall for related past work before planning.' : ''
-        return setup + serializeTask(task) + hint
+        return `${setup}${serializeTask(task)}${hint}\n\n[odd] NEXT: load the protocol with odd_skill_load "odd-orchestrator" (if you have not in this session), then follow the task's "Next step".`
       })
 
     tool('odd_task_read', 'Read a task file (call first when resuming)',
@@ -308,7 +338,9 @@ export function createOddExtension(opts: OddOptions = {}) {
           ? `\n[odd] Task closed: record Decisions, Lessons${t.frontmatter.type === 'hotfix' ? ' and Root cause' : ''} in the task file, then call odd_memory_capture.` : ''
         const tip = a.outcome === 'done' && t.frontmatter.status === 'in_progress'
           ? `\n[odd] Phase finished. All state is in the task file, so this is a good moment to /compact, or to run /odd-resume ${t.frontmatter.id} --new.` : ''
-        return `status=${t.frontmatter.status} phase=${t.frontmatter.phase} review_loops=${t.frontmatter.review_loops}${hint}${tip}`
+        const next = t.frontmatter.status === 'in_progress' || t.frontmatter.status === 'needs_input' || t.frontmatter.status === 'blocked' || t.frontmatter.status === 'done'
+          ? `\n[odd] NEXT: ${(getSection(t.body, 'Next step') ?? '').split('\n')[0]}` : ''
+        return `status=${t.frontmatter.status} phase=${t.frontmatter.phase} review_loops=${t.frontmatter.review_loops}${next}${hint}${tip}`
       })
 
     tool('odd_task_unblock', 'Remove a dependency edge (only when the human agrees)',

@@ -63,6 +63,8 @@ export interface GuardsConfig {
   readonly_phases: string[]
   /** Block the generic `subagent` tool of pi-subagents: subagents go through odd_dispatch / odd_delegate. */
   block_subagent_tool: boolean
+  /** When the agent tries to stop while the active task sits in a subagent phase (code-review, verify), make it call odd_dispatch. */
+  nudge_dispatch: boolean
 }
 
 export interface OddConfig {
@@ -132,7 +134,7 @@ export const DEFAULT_CONFIG: OddConfig = {
   phase_skills: {},
   diff_command: 'git diff HEAD',
   memory: { enabled: false, scope: 'project', max_item_chars: 1500, recall_limit: 5 },
-  guards: { enabled: true, block_git: true, protect_task_files: true, readonly_phases: ['grill', 'story', 'to-tickets'], block_subagent_tool: true },
+  guards: { enabled: true, block_git: true, protect_task_files: true, readonly_phases: ['grill', 'story', 'to-tickets'], block_subagent_tool: true, nudge_dispatch: true },
   commit: {
     phases: ['ship'],
     protected_branches: ['main', 'master'],
@@ -191,6 +193,7 @@ guards:                 # enforced by the extension while the project has .odd/
   protect_task_files: true # write/edit cannot touch .odd/tasks/ (only odd_task_* tools do)
   readonly_phases: [grill, story, to-tickets] # no write/edit while the active task is in these phases
   block_subagent_tool: true # the generic pi-subagents tool is blocked: use odd_dispatch / odd_delegate
+  nudge_dispatch: true  # the agent cannot stop while the active task waits for odd_dispatch (bounded by the retry/loop limits)
 delegate:               # units of work handed to a clean-context subagent without leaving the phase
   implement:
     readonly: false     # may edit files and run commands; never commits, never touches the task file
@@ -297,7 +300,7 @@ export function validateConfig(cfg: OddConfig): void {
   if (!strings(c.deny_globs)) throw new Error('commit.deny_globs must be a list of file name globs')
   if (!Number.isInteger(c.max_subject) || c.max_subject < 20 || c.max_subject > 200) throw new Error('commit.max_subject must be an integer between 20 and 200')
   const g = cfg.guards
-  for (const k of ['enabled', 'block_git', 'protect_task_files', 'block_subagent_tool'] as const) {
+  for (const k of ['enabled', 'block_git', 'protect_task_files', 'block_subagent_tool', 'nudge_dispatch'] as const) {
     if (typeof g[k] !== 'boolean') throw new Error(`guards.${k} must be true or false`)
   }
   if (!strings(g.readonly_phases) && !(Array.isArray(g.readonly_phases) && g.readonly_phases.length === 0)) throw new Error('guards.readonly_phases must be a list of phase names')

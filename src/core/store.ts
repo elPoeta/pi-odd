@@ -127,7 +127,7 @@ export async function createTask(cwd: string, input: CreateInput, rootDir = DEFA
     body: newBody(title, input.goal),
   }
   t = { ...t, body: setSection(t.body, 'Plan', renderPlan(phases, t.frontmatter)) }
-  t = { ...t, body: setSection(t.body, 'Next step', nextStepText(cfg, start, input.type)) }
+  t = { ...t, body: setSection(t.body, 'Next step', nextStepText(cfg, start, input.type, input.name)) }
   t = appendLog(t, 'orchestrator', `created (${input.type}), starting at ${start}`)
   await mkdir(tasksDir(cwd, rootDir), { recursive: true })
   await writeFile(file, serializeTask(t), { encoding: 'utf8', flag: 'wx' })

@@ -47,6 +47,7 @@ creates a task, loads the `odd-orchestrator` skill and walks the workflow.
 | `protect_task_files` | `write`/`edit` on `.odd/tasks/**`. |
 | `readonly_phases` | `write`/`edit` while the active task is in `grill`, `story` or `to-tickets` (`AGENTS.md`/`CLAUDE.md` excepted). `/odd-detach` lifts it. |
 | `block_subagent_tool` | The generic `subagent` tool of pi-subagents: it would bypass the packet, the recording and the verification. |
+| `nudge_dispatch` | Not a block but a driver: if the agent tries to stop while the active task sits in a subagent phase (`code-review`, `verify`), an `agent_before_settle` hook makes it call `odd_dispatch` (once per task/phase/loop/retry, so it is bounded by the same limits as the workflow). `odd_task_advance` and `odd_task_create` also end with an explicit `[odd] NEXT:` line. |
 
 The guards watch the **main agent**. A subagent with `bash` (implement, verify) is not watched by them: `odd_delegate`
 compares `git rev-parse HEAD` before and after and warns if the child committed.
@@ -75,15 +76,17 @@ Models: subagents use whatever model pi-subagents resolves for them. Configure i
 src/core/        pure Node: task format, workflow, store (+lock), registry, packet, contract, dispatch, commit, memory
 src/host/pi/     the adapter: index.ts (extension), guards.ts, persona.ts, role-agents.ts, subagent-client.ts
 builtin-skills/  the 15 skills
-tests/           vitest (90 tests): core, guards, extension against a fake ExtensionAPI, subagent client against a fake bus
+tests/           vitest: core, guards, extension against a fake ExtensionAPI, subagent client against a fake bus,
+                 and e2e on the real Pi runtime (createAgentSession + scripted faux model)
 ```
 
 `src/core` does not import Pi. A different host only needs a new `src/host/<name>/`.
 
 ## Verification status
 
-Checked in this repo: `tsc --noEmit` against the real Pi 1.8 types; 90 tests; the real `pi` binary loads the
-extension (`--odd` shows in `pi --help`) and runs `/odd-init` and `/odd-skills check`.
+Checked in this repo: `tsc --noEmit` against the real Pi 1.8 types; the test suite (including e2e runs on the real Pi
+runtime with a scripted model, where `odd_dispatch` goes through Pi's tool pipeline and `agent_before_settle` drives it);
+the real `pi` binary loads the extension (`--odd` shows in `pi --help`) and runs `/odd-init` and `/odd-skills check`.
 
 **Not yet verified against a live pi-subagents** (isolated in `subagent-client.ts`, fail closed; run with `ODD_DEBUG=1` to
 print the raw response):
@@ -91,7 +94,7 @@ print the raw response):
 1. the values of `response.status` (only `"completed"` counts as success),
 2. the shape of `response.result` in structured mode,
 3. the payload of the `cancel` event (assumed: the same `requestId/ownerRunId/nodeId` tuple),
-4. that the delegation request may be emitted from inside a tool's `execute()` (the docs ask for an event callback).
+4. that the *real* pi-subagents accepts a delegation request emitted from inside a tool's `execute()` (the docs ask for an event callback). The emission itself works on Pi's real event bus, with a fake responder.
 
 Smoke test with a real model, in a scratch git repo:
 

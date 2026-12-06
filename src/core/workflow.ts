@@ -16,9 +16,11 @@ export function renderPlan(phases: string[], fm: Pick<Frontmatter, 'done_phases'
   return phases.map((p) => (fm.skipped_phases.includes(p) ? `- [-] ${p} (skipped)` : `- [${fm.done_phases.includes(p) ? 'x' : ' '}] ${p}`)).join('\n')
 }
 
-export function nextStepText(cfg: OddConfig, phase: string, type: string): string {
-  const mode = cfg.dispatch[phase] ? `call odd_dispatch (runs in a clean-context subagent)` : `run it inline: odd_skill_load "${cfg.phase_skills[phase] ?? phase}" and follow it`
-  return `Phase "${phase}" of this ${type} task: ${mode}.`
+export function nextStepText(cfg: OddConfig, phase: string, type: string, id?: string): string {
+  if (cfg.dispatch[phase]) {
+    return `Phase "${phase}" of this ${type} task runs in a clean-context subagent: call odd_dispatch${id ? ` with name "${id}"` : ''} NOW. Do not do this phase yourself and do not ask the human first.`
+  }
+  return `Phase "${phase}" of this ${type} task runs inline: odd_skill_load "${cfg.phase_skills[phase] ?? phase}" and follow it.`
 }
 
 export function advance(task: Task, cfg: OddConfig, input: AdvanceInput, now = new Date()): Task {
@@ -84,7 +86,7 @@ export function advance(task: Task, cfg: OddConfig, input: AdvanceInput, now = n
     f.status === 'done' ? 'Task complete. Offer odd_task_archive and run odd_task_list for the new frontier.'
     : f.status === 'blocked' ? 'BLOCKED. Stop and tell the human why; do not work around it.'
     : f.status === 'needs_input' ? 'Waiting for the human. When they answer: odd_task_answer, then re-run this phase.'
-    : nextStepText(cfg, f.phase, f.type)
+    : nextStepText(cfg, f.phase, f.type, f.id)
   return setNextStep(next, step)
 }
 
