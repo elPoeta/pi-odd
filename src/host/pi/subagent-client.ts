@@ -13,13 +13,19 @@
  * Fail closed: anything that is not an explicit success becomes a stopReason other than
  * "completed", which dispatch.ts records as a failed attempt.
  *
- * UNVERIFIED against a live pi-subagents (settle with the smoke test, see README of this folder):
- *   1. the values of response.status (only "completed" is treated as success),
- *   2. the exact shape of response.result in structured mode (parseReport validates it anyway),
- *   3. the payload of the cancel event (assumed to be the same identity tuple).
+ * Verified against pi-subagents 0.90.0 (src/api/delegation.d.ts, src/slash/delegation-adapters.js):
+ *   - status is one of completed | failed | timed_out | cancelled | interrupted | tool_budget_exhausted |
+ *     structured_output_failed | acceptance_failed | duplicate_node | unavailable_context (+ invalid_request,
+ *     which may omit ownerRunId/nodeId); only "completed" is success here;
+ *   - result is { kind: "structured", value } (or { kind: "text", text }); error is a string;
+ *   - cancel takes the same { requestId, ownerRunId, nodeId } tuple.
+ * "failed" means the child ended with an error, a non-zero exit code, or without delivering the requested
+ * structured result. Read-only roles are retried once on "failed" (idempotent); writers never are.
+ * Still unverified against a live run: that a request emitted from inside a tool's execute() is accepted.
  */
 import { randomUUID } from 'node:crypto'
 import type { RunRequest, RunResult, SubagentClient } from '../../core/dispatch'
+import { debugLog } from './debug'
 import type { PiLike, RoleAgents } from './role-agents'
 
 export const DELEGATION_EVENTS = {
@@ -31,6 +37,8 @@ export const DELEGATION_EVENTS = {
 } as const
 
 export interface PiSubagentsClientOptions {
+  /** Extra attempts for a read-only role whose child ended "failed". Writers are never retried. Default 1. */
+  retryReadonly?: number
   /** Nobody answered (no started/update/response) within this time: pi-subagents is missing or not ready. */
   startTimeoutMs?: number
   /** After an abort, how long to wait for the terminal response before giving up. */
@@ -65,21 +73,15 @@ export function createPiSubagentsClient(
   const startTimeoutMs = opts.startTimeoutMs ?? 10_000
   const abortGraceMs = opts.abortGraceMs ?? 15_000
 
-  return {
-    async run(req: RunRequest): Promise<RunResult> {
-      // Foreground children do not load the parent's extensions, so mem_* cannot reach them.
-      if (req.role.memory !== 'none') {
-        throw new Error(`role memory="${req.role.memory}" is not supported with pi-subagents (children load no extensions, so mem_* tools are unavailable). Use memory: none`)
-      }
-      if (req.signal.aborted) return { stopReason: 'aborted', outputText: '' }
-      const agent = agents.ensure(req.roleId, req.role)
-
+  /** One delegation request, one terminal response. */
+  const attempt = async (req: RunRequest, agent: string): Promise<RunResult> => {
       const requestId = randomUUID()
       const ownerRunId = req.label
       // Unique per attempt: retries and review loops reuse the same task and role.
       const nodeId = `${req.roleId.replace(/[^A-Za-z0-9._-]/g, '-')}-${requestId.slice(0, 8)}`
       const tuple = { requestId, ownerRunId, nodeId }
-      const mine = (p: any) => !!p && p.requestId === requestId && p.ownerRunId === ownerRunId && p.nodeId === nodeId
+      // invalid_request responses may carry only the identity fields that were valid
+      const mine = (p: any) => !!p && p.requestId === requestId && (p.ownerRunId === undefined || p.ownerRunId === ownerRunId) && (p.nodeId === undefined || p.nodeId === nodeId)
 
       return await new Promise<RunResult>((resolve, reject) => {
         const unsubs: Array<() => void> = []
@@ -104,11 +106,13 @@ export function createPiSubagentsClient(
 
         // Subscribe BEFORE emitting: a handler may answer synchronously.
         unsubs.push(pi.events.on(DELEGATION_EVENTS.started, alive))
-        unsubs.push(pi.events.on(DELEGATION_EVENTS.update, alive))
+        unsubs.push(pi.events.on(DELEGATION_EVENTS.update, (p: any) => {
+          alive(p)
+          if (mine(p) && process.env.ODD_DEBUG) debugLog(ctx.cwd, `update ${nodeId}: tool=${p.currentTool ?? '-'} toolCount=${p.toolCount ?? '-'} turns=${p.usage?.turns ?? '-'}`)
+        }))
         unsubs.push(pi.events.on(DELEGATION_EVENTS.response, (p) => {
           if (!mine(p)) return
-          // ODD_DEBUG=1 prints the raw response: use it to settle the UNVERIFIED items in the header.
-          if (process.env.ODD_DEBUG) console.error('[odd] delegation response', JSON.stringify(p).slice(0, 4000))
+          debugLog(ctx.cwd, `response ${req.roleId} ${nodeId}: ${JSON.stringify(p).slice(0, 4000)}`)
           finish(() => resolve(toRunResult(p)))
         }))
 
@@ -118,6 +122,7 @@ export function createPiSubagentsClient(
         )
         req.signal.addEventListener('abort', onAbort, { once: true })
 
+        debugLog(ctx.cwd, `request ${req.roleId} agent=${agent} owner=${ownerRunId} node=${nodeId}`)
         try {
           pi.events.emit(DELEGATION_EVENTS.request, {
             ...tuple,
@@ -132,6 +137,26 @@ export function createPiSubagentsClient(
           finish(() => reject(e))
         }
       })
+  }
+
+  return {
+    async run(req: RunRequest): Promise<RunResult> {
+      // Foreground children do not load the parent's extensions, so mem_* cannot reach them.
+      if (req.role.memory !== 'none') {
+        throw new Error(`role memory="${req.role.memory}" is not supported with pi-subagents (children load no extensions, so mem_* tools are unavailable). Use memory: none`)
+      }
+      if (req.signal.aborted) return { stopReason: 'aborted', outputText: '' }
+      const agent = agents.ensure(req.roleId, req.role)
+      const attempts = 1 + (req.role.readonly ? Math.max(0, opts.retryReadonly ?? 1) : 0)
+      let last: RunResult = { stopReason: 'aborted', outputText: '' }
+      for (let i = 0; i < attempts; i++) {
+        if (req.signal.aborted) return last
+        last = await attempt(req, agent)
+        const failed = last.stopReason === 'failed' || last.stopReason.startsWith('failed: ')
+        if (!failed) return last
+        debugLog(ctx.cwd, `attempt ${i + 1}/${attempts} of ${req.roleId} failed: ${last.stopReason}`)
+      }
+      return last
     },
   }
 }

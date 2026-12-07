@@ -45,6 +45,8 @@ const RULES = [
   'You are a clean-context ODD subagent: you remember nothing of the conversation, everything is in the handoff packet.',
   'Never commit, push, stash, reset or rewrite git history. Never edit anything under .odd/.',
   'Deliver your result through the structured output (the report contract in the packet). Do not claim a test passed unless you ran it.',
+  'Use ls or find to list a directory: read is for files only and fails on a directory.',
+  'Submit the structured report as your LAST step, alone: only after every other tool call has returned, never in the same turn as other tool calls.',
 ].join('\n')
 
 export interface RuntimeAgentDefinition { description: string; systemPrompt: string; tools: string[] }

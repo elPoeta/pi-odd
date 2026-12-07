@@ -88,13 +88,37 @@ Checked in this repo: `tsc --noEmit` against the real Pi 1.8 types; the test sui
 runtime with a scripted model, where `odd_dispatch` goes through Pi's tool pipeline and `agent_before_settle` drives it);
 the real `pi` binary loads the extension (`--odd` shows in `pi --help`) and runs `/odd-init` and `/odd-skills check`.
 
-**Not yet verified against a live pi-subagents** (isolated in `subagent-client.ts`, fail closed; run with `ODD_DEBUG=1` to
-print the raw response):
+**Verified by reading pi-subagents 0.90.0** (`src/api/delegation.d.ts`, `src/slash/delegation-adapters.js`): the
+`response.status` values (only `completed` is success), the `{ kind: "structured", value }` result, and the `cancel` tuple.
 
-1. the values of `response.status` (only `"completed"` counts as success),
-2. the shape of `response.result` in structured mode,
-3. the payload of the `cancel` event (assumed: the same `requestId/ownerRunId/nodeId` tuple),
-4. that the *real* pi-subagents accepts a delegation request emitted from inside a tool's `execute()` (the docs ask for an event callback). The emission itself works on Pi's real event bus, with a fake responder.
+**Still unverified against a live run:** that the real pi-subagents accepts a delegation request emitted from inside a
+tool's `execute()` (the docs ask for an event callback). The emission itself works on Pi's real event bus with a fake responder.
+
+### When a subagent shows `failed`
+
+`failed` means the child ended with an error, a non-zero exit code, or without delivering the structured report. A single
+failing tool call (for example `read` on a directory) does not mark it by itself: pi-subagents only counts tool errors that
+come after the child's last text, or after its structured-report call (parallel tool calls in the same turn can land there).
+What pi-odd does about it:
+
+- the roles are told to list directories with `ls`/`find` and to submit the report alone, as the last step;
+- a **read-only** role (explore, code-review, verify) whose child ends `failed` is retried once; writers never are;
+- the tool result carries the child's own error text (`stopReason "failed: <error>"`; expand the `odd_delegate` /
+  `odd_dispatch` result in the TUI to read it).
+
+### Debug log
+
+Pi's TUI hides stderr, so the log goes to a **file**. Start Pi with the variable and read the file from another terminal:
+
+```bash
+ODD_DEBUG=1 pi                       # writes <project>/.odd/debug.log
+tail -f .odd/debug.log               # in a second terminal, from the project folder
+ODD_DEBUG=1 ODD_DEBUG_FILE=/tmp/odd.log pi   # or choose the file
+```
+
+It records each delegation request, the child's progress (current tool, tool count, turns), every raw response with its
+`status` / `error` / `exitCode`, and each failed attempt. Nothing is written when `ODD_DEBUG` is unset. Add `.odd/debug.log`
+to your `.gitignore`.
 
 Smoke test with a real model, in a scratch git repo:
 

@@ -1,5 +1,8 @@
 // These tests pin OUR side of the contract against a fake event bus. They encode assumptions
 // about pi-subagents (see the UNVERIFIED list in subagent-client.ts); they do not prove them.
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createPiSubagentsClient, DELEGATION_EVENTS } from '../../src/host/pi/subagent-client'
 import { RoleAgents, RUNTIME_AGENT_REGISTER_EVENT, allowedTools } from '../../src/host/pi/role-agents'
@@ -34,6 +37,43 @@ describe('role tool allowlists', () => {
   it('implement can edit and run', () => expect(allowedTools({ ...ROLE, readonly: false, allow_shell: true })).toEqual(['read', 'grep', 'find', 'ls', 'bash', 'write', 'edit']))
   it('never names an odd_* or mem_* tool', () => {
     for (const r of [ROLE, { ...ROLE, readonly: false }]) expect(allowedTools(r).some((t) => /^(odd_|mem_)/.test(t))).toBe(false)
+  })
+})
+
+describe('retry of read-only roles', () => {
+  const scripted = (statuses: string[]) => {
+    let n = 0
+    return fakePi({ respond: (req, bus) => reply(bus, req, statuses[n++] === 'ok' ? { status: 'completed', result: { kind: 'structured', value: { ok: 1 } } } : { status: 'failed', error: 'read failed (exit 1): EISDIR' }) })
+  }
+  const count = (log: Array<{ event: string }>) => log.filter((l) => l.event === DELEGATION_EVENTS.request).length
+
+  it('retries once when a read-only child ends failed, with a fresh node each time', async () => {
+    const { pi, log } = scripted(['bad', 'ok'])
+    const r = await run(createPiSubagentsClient(pi, { cwd: '/p' }, new RoleAgents(pi)))
+    expect(r).toMatchObject({ stopReason: 'completed', structured: { ok: 1 } })
+    const nodes = log.filter((l) => l.event === DELEGATION_EVENTS.request).map((l) => l.payload.nodeId)
+    expect(nodes).toHaveLength(2); expect(new Set(nodes).size).toBe(2)
+  })
+  it('gives up after the retry and reports the child\'s own error', async () => {
+    const { pi, log } = scripted(['bad', 'bad', 'ok'])
+    const r = await run(createPiSubagentsClient(pi, { cwd: '/p' }, new RoleAgents(pi)))
+    expect(r.stopReason).toBe('failed: EISDIR'.replace('EISDIR', 'read failed (exit 1): EISDIR')); expect(count(log)).toBe(2)
+  })
+  it('never retries a writer (implement) or a non-failed status', async () => {
+    const w = scripted(['bad', 'ok'])
+    await run(createPiSubagentsClient(w.pi, { cwd: '/p' }, new RoleAgents(w.pi)), { role: { ...ROLE, readonly: false } })
+    expect(count(w.log)).toBe(1)
+    const t = fakePi({ respond: (req, bus) => reply(bus, req, { status: 'timed_out' }) })
+    expect((await run(createPiSubagentsClient(t.pi, { cwd: '/p' }, new RoleAgents(t.pi)))).stopReason).toBe('timed_out'); expect(count(t.log)).toBe(1)
+  })
+  it('retryReadonly: 0 switches it off', async () => {
+    const { pi, log } = scripted(['bad', 'ok'])
+    await run(createPiSubagentsClient(pi, { cwd: '/p' }, new RoleAgents(pi), { retryReadonly: 0 }))
+    expect(count(log)).toBe(1)
+  })
+  it('matches an invalid_request answer that carries only the requestId', async () => {
+    const { pi } = fakePi({ respond: (req, bus) => queueMicrotask(() => bus.emit(DELEGATION_EVENTS.response, { requestId: req.requestId, status: 'invalid_request', error: 'bad schema' })) })
+    expect((await run(createPiSubagentsClient(pi, { cwd: '/p' }, new RoleAgents(pi)))).stopReason).toBe('invalid_request: bad schema')
   })
 })
 
@@ -102,5 +142,21 @@ describe('createPiSubagentsClient', () => {
     expect(log.filter((l) => l.event === RUNTIME_AGENT_REGISTER_EVENT)).toHaveLength(2)
     expect(log.some((l) => l.event === 'disposed')).toBe(true)
     agents.disposeAll()
+  })
+})
+
+describe('ODD_DEBUG log file', () => {
+  it('writes request, update and response to <project>/.odd/debug.log, and nothing when off', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'oddlog-'))
+    const { pi } = fakePi({ respond: (req, bus) => { bus.emit(DELEGATION_EVENTS.update, { requestId: req.requestId, ownerRunId: req.ownerRunId, nodeId: req.nodeId, currentTool: 'read', toolCount: 3 }); reply(bus, req, { status: 'failed', error: 'read failed (exit 1): EISDIR' }) } })
+    delete process.env.ODD_DEBUG
+    await run(createPiSubagentsClient(pi, { cwd }, new RoleAgents(pi), { retryReadonly: 0 }))
+    expect(() => readFileSync(join(cwd, '.odd', 'debug.log'), 'utf8')).toThrow()
+    process.env.ODD_DEBUG = '1'
+    try { await run(createPiSubagentsClient(pi, { cwd }, new RoleAgents(pi), { retryReadonly: 0 })) } finally { delete process.env.ODD_DEBUG }
+    const log = readFileSync(join(cwd, '.odd', 'debug.log'), 'utf8')
+    expect(log).toMatch(/request dispatch:code-review agent=odd\.dispatch\.code-review/)
+    expect(log).toMatch(/update .*tool=read toolCount=3/)
+    expect(log).toMatch(/response dispatch:code-review .*EISDIR/)
   })
 })
