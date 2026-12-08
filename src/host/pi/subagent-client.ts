@@ -56,10 +56,29 @@ function errorText(e: unknown): string {
   return [text(o.code), text(o.message)].filter(Boolean).join(': ')
 }
 
+/** "[model x, 20 turns, 26 tool calls, 962k input tokens, 30.0 min, 90s/turn; provider errors: 3 (rate_limited)]" */
+export function statsSuffix(r: any): string {
+  const u = r?.usage
+  const d = r?.providerDiagnostics
+  const parts: string[] = []
+  const run: string[] = []
+  if (typeof r?.model === 'string') run.push(`model ${r.model}`)
+  if (u) {
+    run.push(`${u.turns} turns`, `${u.toolCalls} tool calls`, `${Math.round((u.input ?? 0) / 1000)}k input tokens`)
+    if (u.durationMs) run.push(`${(u.durationMs / 60000).toFixed(1)} min`)
+    if (u.turns && u.durationMs) run.push(`${Math.round(u.durationMs / u.turns / 1000)}s/turn`)
+  }
+  if (run.length) parts.push(run.join(', '))
+  if (d?.errorCount) parts.push(`provider errors: ${d.errorCount}${d.lastError?.kind ? ` (${d.lastError.kind})` : ''}`)
+  return parts.length ? ` [${parts.join('; ')}]` : ''
+}
+
 export function toRunResult(response: any): RunResult {
   const status = String(response?.status)
   const detail = errorText(response?.error)
-  const stopReason = status === 'completed' ? 'completed' : detail ? `${status}: ${detail}` : status
+  const base = status === 'completed' ? 'completed' : detail ? `${status}: ${detail}` : status
+  // Say what the child did before it ended, so a timeout explains itself without turning debug on.
+  const stopReason = status === 'completed' ? base : base + statsSuffix(response)
   const r = response?.result
   // Structured mode returns the validated JSON value; tolerate a { kind, value } wrapper.
   const structured = r && typeof r === 'object' && (r as any).kind === 'structured' && 'value' in (r as any) ? (r as any).value : r
@@ -80,6 +99,7 @@ export function createPiSubagentsClient(
       // Unique per attempt: retries and review loops reuse the same task and role.
       const nodeId = `${req.roleId.replace(/[^A-Za-z0-9._-]/g, '-')}-${requestId.slice(0, 8)}`
       const tuple = { requestId, ownerRunId, nodeId }
+      const timeoutMs = req.role.timeout_minutes ? Math.round(req.role.timeout_minutes * 60_000) : opts.timeoutMs
       // invalid_request responses may carry only the identity fields that were valid
       const mine = (p: any) => !!p && p.requestId === requestId && (p.ownerRunId === undefined || p.ownerRunId === ownerRunId) && (p.nodeId === undefined || p.nodeId === nodeId)
 
@@ -106,9 +126,19 @@ export function createPiSubagentsClient(
 
         // Subscribe BEFORE emitting: a handler may answer synchronously.
         unsubs.push(pi.events.on(DELEGATION_EVENTS.started, alive))
+        let lastKey = ''
+        let lastLoggedAt = 0
         unsubs.push(pi.events.on(DELEGATION_EVENTS.update, (p: any) => {
           alive(p)
-          if (mine(p) && process.env.ODD_DEBUG) debugLog(ctx.cwd, `update ${nodeId}: tool=${p.currentTool ?? '-'} toolCount=${p.toolCount ?? '-'} turns=${p.usage?.turns ?? '-'}`)
+          if (!process.env.ODD_DEBUG || !mine(p)) return
+          // Log on change, plus a heartbeat every 30 s: a long gap between lines means the child (or the provider) is waiting.
+          const diag = p.providerDiagnostics ? ` providerDiagnostics=${JSON.stringify(p.providerDiagnostics)}` : ''
+          const key = `${p.usage?.turns}|${p.toolCount}|${p.currentTool}|${diag}`
+          const now = Date.now()
+          if (key === lastKey && now - lastLoggedAt < 30_000) return
+          lastKey = key; lastLoggedAt = now
+          const u = p.usage ?? {}
+          debugLog(ctx.cwd, `update ${nodeId}: t=${Math.round((p.durationMs ?? 0) / 1000)}s turns=${u.turns ?? '-'} tools=${p.toolCount ?? '-'} tool=${p.currentTool ?? '-'} in=${u.input ?? '-'} cacheRead=${u.cacheRead ?? '-'} out=${u.output ?? '-'}${p.model ? ` model=${p.model}` : ''}${diag}`)
         }))
         unsubs.push(pi.events.on(DELEGATION_EVENTS.response, (p) => {
           if (!mine(p)) return
@@ -131,7 +161,12 @@ export function createPiSubagentsClient(
             context: 'fresh',
             cwd: ctx.cwd,
             result: { kind: 'structured', schema: req.outputSchema },
-            ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+            ...(timeoutMs ? { timeoutMs } : {}),
+            ...(req.role.model ? { model: req.role.model } : {}),
+            ...(req.role.thinking ? { thinking: req.role.thinking } : {}),
+            // Read-only roles only (pi-subagents advises against budgets on writers). Soft = nudge to finalize;
+            // the hard cap is twice that, because hitting it turns the run into tool_budget_exhausted and loses the report.
+            ...(req.role.readonly && req.role.max_tool_calls ? { toolBudget: { soft: req.role.max_tool_calls, hard: req.role.max_tool_calls * 2 } } : {}),
           })
         } catch (e) {
           finish(() => reject(e))

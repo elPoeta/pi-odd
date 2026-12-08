@@ -49,13 +49,26 @@ const RULES = [
   'Submit the structured report as your LAST step, alone: only after every other tool call has returned, never in the same turn as other tool calls.',
 ].join('\n')
 
-export interface RuntimeAgentDefinition { description: string; systemPrompt: string; tools: string[] }
+export interface RuntimeAgentDefinition {
+  description: string
+  systemPrompt: string
+  tools: string[]
+  /** A lean child: our prompt only (no Pi base prompt), no AGENTS.md, no skills catalog. Fewer tokens on every turn. */
+  systemPromptMode: 'replace'
+  inheritProjectContext: boolean
+  inheritGlobalContext: false
+  inheritSkills: false
+}
 
 export function definitionFor(roleId: string, role: RoleConfig): RuntimeAgentDefinition {
   return {
     description: `ODD ${roleId} subagent (${role.readonly ? 'read-only' : 'may edit files'}, clean context)`,
     systemPrompt: role.persona ? `${role.persona}\n\n${RULES}` : RULES,
     tools: allowedTools(role),
+    systemPromptMode: 'replace',
+    inheritProjectContext: role.inherit_context === true,
+    inheritGlobalContext: false,
+    inheritSkills: false,
   }
 }
 

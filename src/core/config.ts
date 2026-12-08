@@ -27,6 +27,16 @@ export interface RoleConfig {
   memory: 'none' | 'read'
   /** Orchestrator runs this itself after the subagent reports done; failure => failed. */
   verify_command?: string
+  /** Model for the child ("provider/id"); default: whatever pi-subagents resolves. A fast, non-thinking model suits reviews. */
+  model?: string
+  /** Thinking level of the child: off | minimal | low | medium | high | xhigh | max. */
+  thinking?: string
+  /** Let the child inherit AGENTS.md / CLAUDE.md and Pi's skills catalog in its system prompt. Default false: a lean prompt is faster. */
+  inherit_context?: boolean
+  /** Wall-clock limit for one run of the child, in minutes (pi-subagents' own default is 30). */
+  timeout_minutes?: number
+  /** Read-only roles only: after this many tool calls the child is told to finalize (hard cap is twice this). */
+  max_tool_calls?: number
 }
 
 /** Engram integration. Opt-in: the task md stays the source of truth, Engram is derived memory. */
@@ -71,7 +81,7 @@ export interface OddConfig {
   version: number
   /** manual = ask the human between phases; auto = only for low-risk phases. */
   mode: 'manual' | 'auto'
-  limits: { max_review_loops: number; max_step_retries: number; delegate_over_files: number }
+  limits: { max_review_loops: number; max_step_retries: number; delegate_over_files: number; max_diff_chars: number }
   /** Ordered phases per task type. Each phase maps to a skill name. */
   workflows: Record<TaskType, string[]>
   /** Phase to return to when code-review requests changes. */
@@ -114,7 +124,7 @@ export const DEFAULT_SKILLS_PATHS = [
 export const DEFAULT_CONFIG: OddConfig = {
   version: 1,
   mode: 'manual',
-  limits: { max_review_loops: 3, max_step_retries: 2, delegate_over_files: 3 },
+  limits: { max_review_loops: 3, max_step_retries: 2, delegate_over_files: 3, max_diff_chars: 40000 },
   workflows: {
     plan: ['grill', 'to-tickets'],
     feature: ['story', 'pair', 'code-review', 'verify', 'ship'],
@@ -124,12 +134,12 @@ export const DEFAULT_CONFIG: OddConfig = {
   review_loopback: { plan: 'grill', feature: 'pair', hotfix: 'fix', refactor: 'refactor' },
   skills_paths: [...DEFAULT_SKILLS_PATHS],
   dispatch: {
-    'code-review': { ...ROLE_DEFAULTS, include_diff: true, skills: ['testing'] },
-    verify: { ...ROLE_DEFAULTS, allow_shell: true },
+    'code-review': { ...ROLE_DEFAULTS, include_diff: true, skills: ['testing'], timeout_minutes: 15, max_tool_calls: 25 },
+    verify: { ...ROLE_DEFAULTS, allow_shell: true, timeout_minutes: 20 },
   },
   delegate: {
     implement: { ...ROLE_DEFAULTS, readonly: false, allow_shell: true, skills: ['tdd', 'testing'], require_tests: true },
-    explore: { ...ROLE_DEFAULTS, readonly: true, allow_shell: false },
+    explore: { ...ROLE_DEFAULTS, readonly: true, allow_shell: false, timeout_minutes: 10, max_tool_calls: 25 },
   },
   phase_skills: {},
   diff_command: 'git diff HEAD',
@@ -150,6 +160,7 @@ limits:
   max_review_loops: 3   # pair <-> code-review iterations before the task is blocked
   max_step_retries: 2   # failed retries per phase before the task is blocked
   delegate_over_files: 3 # a step touching more files than this goes to a subagent (0 = always delegate)
+  max_diff_chars: 40000  # the diff in a handoff packet is clipped here (~10k tokens); it is resent on EVERY turn of the child, so keep it small. The child can read the files itself
 workflows:
   plan: [grill, to-tickets]   # an idea becomes tickets; each ticket is a feature task
   feature: [story, pair, code-review, verify, ship]
@@ -177,10 +188,15 @@ dispatch:               # phases run in a clean-context subagent; others run inl
     # tool_deny: []     # extra tools to hide
     # memory: none      # only "none" works with pi-subagents (children load no extensions)
     # verify_command: "" # orchestrator-run check after the child reports done
+    timeout_minutes: 15 # wall-clock limit of one run (pi-subagents' default is 30); a timeout asks YOU what to do
+    max_tool_calls: 25  # read-only roles: after this many tool calls the child is told to wrap up (hard cap = 2x)
+    # model: "provider/id" # a fast, non-thinking model suits reviews
+    # thinking: low     # off | minimal | low | medium | high | xhigh | max
   verify:
     readonly: true      # no write/edit tools...
     allow_shell: true   # ...but it may run commands to observe behavior (curl, the app, the CLI)
     include_diff: false # it judges behavior, not the diff
+    timeout_minutes: 20
   # to disable: set a phase to null, e.g.  code-review: null
 commit:                 # odd_commit, used by the commit skill after YOU approve the exact messages and files
   phases: [ship]        # commits are only allowed while the task is in these phases
@@ -203,6 +219,8 @@ delegate:               # units of work handed to a clean-context subagent witho
     # verify_command: "" # orchestrator-run check after the child reports done (e.g. your test command)
   explore:
     readonly: true      # reads and searches only; returns a compact answer with file:line references
+    timeout_minutes: 10
+    max_tool_calls: 25
 memory:                 # Engram integration (opt-in, needs the gentle-engram Pi package). The task md stays the source of truth.
   enabled: false
   scope: project        # project | personal
@@ -274,6 +292,11 @@ export function validateConfig(cfg: OddConfig): void {
     if (role.memory !== 'none' && role.memory !== 'read') throw new Error(`${where}.memory must be "none" or "read"`)
     if (typeof role.allow_shell !== 'boolean') throw new Error(`${where}.allow_shell must be true or false`)
     if (typeof role.require_tests !== 'boolean') throw new Error(`${where}.require_tests must be true or false`)
+    if (role.inherit_context !== undefined && typeof role.inherit_context !== 'boolean') throw new Error(`${where}.inherit_context must be true or false`)
+    if (role.model !== undefined && (typeof role.model !== 'string' || !role.model.trim())) throw new Error(`${where}.model must be a non-empty string`)
+    if (role.thinking !== undefined && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(role.thinking)) throw new Error(`${where}.thinking must be one of off, minimal, low, medium, high, xhigh, max`)
+    if (role.timeout_minutes !== undefined && !(typeof role.timeout_minutes === 'number' && role.timeout_minutes > 0 && role.timeout_minutes <= 1440)) throw new Error(`${where}.timeout_minutes must be a number between 0 and 1440`)
+    if (role.max_tool_calls !== undefined && !(Number.isInteger(role.max_tool_calls) && role.max_tool_calls >= 2)) throw new Error(`${where}.max_tool_calls must be an integer of at least 2`)
     if (!Array.isArray(role.skills) || role.skills.some((n) => typeof n !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(n))) {
       throw new Error(`${where}.skills must be a list of skill names`)
     }
@@ -289,6 +312,7 @@ export function validateConfig(cfg: OddConfig): void {
   if (!Number.isInteger(cfg.limits.delegate_over_files) || cfg.limits.delegate_over_files < 0) {
     throw new Error('limits.delegate_over_files must be an integer >= 0 (0 = always delegate)')
   }
+  if (!Number.isInteger(cfg.limits.max_diff_chars) || cfg.limits.max_diff_chars < 2000) throw new Error('limits.max_diff_chars must be an integer >= 2000')
   for (const [phase, skill] of Object.entries(cfg.phase_skills)) {
     if (!allPhases.has(phase)) throw new Error(`phase_skills."${phase}" is not a phase of any workflow`)
     if (typeof skill !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(skill)) throw new Error(`phase_skills."${phase}" must be a skill name (lowercase letters, digits, hyphens)`)

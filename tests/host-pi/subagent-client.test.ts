@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { createPiSubagentsClient, DELEGATION_EVENTS } from '../../src/host/pi/subagent-client'
-import { RoleAgents, RUNTIME_AGENT_REGISTER_EVENT, allowedTools } from '../../src/host/pi/role-agents'
+import { createPiSubagentsClient, DELEGATION_EVENTS, statsSuffix, toRunResult } from '../../src/host/pi/subagent-client'
+import { RoleAgents, RUNTIME_AGENT_REGISTER_EVENT, allowedTools, definitionFor } from '../../src/host/pi/role-agents'
 
 const ROLE: any = { readonly: true, include_diff: true, tool_deny: [], allow_shell: false, skills: [], require_tests: false, memory: 'none' }
 
@@ -37,6 +37,26 @@ describe('role tool allowlists', () => {
   it('implement can edit and run', () => expect(allowedTools({ ...ROLE, readonly: false, allow_shell: true })).toEqual(['read', 'grep', 'find', 'ls', 'bash', 'write', 'edit']))
   it('never names an odd_* or mem_* tool', () => {
     for (const r of [ROLE, { ...ROLE, readonly: false }]) expect(allowedTools(r).some((t) => /^(odd_|mem_)/.test(t))).toBe(false)
+  })
+})
+
+describe('role limits reach pi-subagents', () => {
+  const sent = async (role: object) => {
+    const { pi, log } = fakePi({ respond: (req, bus) => reply(bus, req, { status: 'completed', result: { ok: 1 } }) })
+    await run(createPiSubagentsClient(pi, { cwd: '/p' }, new RoleAgents(pi)), { role: { ...ROLE, ...role } })
+    return log.find((l) => l.event === DELEGATION_EVENTS.request)!.payload
+  }
+  it('read-only role: timeout, soft/hard tool budget, model and thinking', async () => {
+    const req = await sent({ timeout_minutes: 15, max_tool_calls: 25, model: 'nvidia/fast', thinking: 'low' })
+    expect(req).toMatchObject({ timeoutMs: 900_000, toolBudget: { soft: 25, hard: 50 }, model: 'nvidia/fast', thinking: 'low' })
+  })
+  it('writer: timeout yes, tool budget never', async () => {
+    const req = await sent({ readonly: false, timeout_minutes: 40, max_tool_calls: 25 })
+    expect(req.timeoutMs).toBe(2_400_000); expect(req.toolBudget).toBeUndefined()
+  })
+  it('nothing extra when the role sets nothing', async () => {
+    const req = await sent({})
+    for (const k of ['timeoutMs', 'toolBudget', 'model', 'thinking']) expect(req[k]).toBeUndefined()
   })
 })
 
@@ -156,7 +176,44 @@ describe('ODD_DEBUG log file', () => {
     try { await run(createPiSubagentsClient(pi, { cwd }, new RoleAgents(pi), { retryReadonly: 0 })) } finally { delete process.env.ODD_DEBUG }
     const log = readFileSync(join(cwd, '.odd', 'debug.log'), 'utf8')
     expect(log).toMatch(/request dispatch:code-review agent=odd\.dispatch\.code-review/)
-    expect(log).toMatch(/update .*tool=read toolCount=3/)
+    expect(log).toMatch(/update .*tools=3 tool=read/)
     expect(log).toMatch(/response dispatch:code-review .*EISDIR/)
+  })
+})
+
+describe('a failed run explains itself', () => {
+  const resp = { status: 'timed_out', error: 'Subagent timed out after 900000ms.', model: 'nvidia/x', usage: { input: 962_000, output: 12_000, cacheRead: 700_000, cacheWrite: 0, cost: 0, turns: 20, toolCalls: 26, durationMs: 1_800_000 }, providerDiagnostics: { errorCount: 3, lastError: { kind: 'rate_limited', message: 'm', at: 1 } } }
+  it('stopReason carries model, turns, seconds per turn and provider errors', () => {
+    expect(toRunResult(resp).stopReason).toBe('timed_out: Subagent timed out after 900000ms. [model nvidia/x, 20 turns, 26 tool calls, 962k input tokens, 30.0 min, 90s/turn; provider errors: 3 (rate_limited)]')
+  })
+  it('a completed run and a response without usage stay plain', () => {
+    expect(toRunResult({ ...resp, status: 'completed' }).stopReason).toBe('completed')
+    expect(statsSuffix({ status: 'failed' })).toBe('')
+  })
+  it('the debug log shows time, turns and provider diagnostics, and skips unchanged repeats', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'oddlog-'))
+    const upd = (req: any, bus: any, extra: object) => bus.emit(DELEGATION_EVENTS.update, { requestId: req.requestId, ownerRunId: req.ownerRunId, nodeId: req.nodeId, ...extra })
+    const { pi } = fakePi({ respond: (req, bus) => {
+      upd(req, bus, { durationMs: 5000, toolCount: 1, currentTool: 'read', usage: { input: 10, output: 1, cacheRead: 0, cacheWrite: 0, turns: 1 } })
+      upd(req, bus, { durationMs: 6000, toolCount: 1, currentTool: 'read', usage: { input: 10, output: 1, cacheRead: 0, cacheWrite: 0, turns: 1 } }) // same key: skipped
+      upd(req, bus, { durationMs: 95000, toolCount: 1, usage: { turns: 2 }, providerDiagnostics: { errorCount: 1, lastError: { kind: 'rate_limited' }, retry: { phase: 'backoff', attempt: 1, maxAttempts: 3, delayMs: 60000 } } })
+      reply(bus, req, { status: 'completed', result: { ok: 1 } })
+    } })
+    process.env.ODD_DEBUG = '1'
+    try { await run(createPiSubagentsClient(pi, { cwd }, new RoleAgents(pi))) } finally { delete process.env.ODD_DEBUG }
+    const lines = readFileSync(join(cwd, '.odd', 'debug.log'), 'utf8').split('\n').filter((l) => l.includes(' update '))
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toMatch(/t=5s turns=1 tools=1 tool=read/)
+    expect(lines[1]).toMatch(/t=95s turns=2 .*rate_limited.*backoff/)
+  })
+})
+
+describe('lean child definition', () => {
+  const ROLE2: any = { readonly: true, tool_deny: [], allow_shell: false }
+  it('replaces the base prompt and inherits nothing by default', () => {
+    expect(definitionFor('dispatch:code-review', ROLE2)).toMatchObject({ systemPromptMode: 'replace', inheritProjectContext: false, inheritGlobalContext: false, inheritSkills: false })
+  })
+  it('inherit_context: true brings AGENTS.md back, and a change re-registers the agent', () => {
+    expect(definitionFor('dispatch:code-review', { ...ROLE2, inherit_context: true }).inheritProjectContext).toBe(true)
   })
 })

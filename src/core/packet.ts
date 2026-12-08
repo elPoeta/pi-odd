@@ -14,13 +14,15 @@ export interface PacketInput {
   diff?: string
   diffError?: string
   workOrder?: string
+  /** Diff clip, in characters. Default MAX_DIFF_CHARS. */
+  maxDiffChars?: number
 }
 
 /** Sections handed over. Never the Log, Handoffs, Open questions or Memory. */
 export const PACKET_SECTIONS = [
   'Goal', 'Story', 'Acceptance criteria', 'Implementation plan', 'Out of scope', 'Test list', 'Root cause', 'Decisions', 'Answers', 'Evidence',
 ]
-export const MAX_DIFF_CHARS = 120_000
+export const MAX_DIFF_CHARS = 40_000
 
 export function buildPacket(p: PacketInput): string {
   const fm = p.task.frontmatter
@@ -35,8 +37,9 @@ export function buildPacket(p: PacketInput): string {
     if (p.diffError) out.push(`## Changes\nThe diff is unavailable (${p.diffError}). Inspect the files named in Evidence.`)
     else if (!p.diff?.trim()) out.push('## Changes\nThere are no changes.')
     else {
-      const clipped = p.diff.length > MAX_DIFF_CHARS
-      out.push(`## Changes (diff)\n\`\`\`diff\n${clipped ? p.diff.slice(0, MAX_DIFF_CHARS) : p.diff}\n\`\`\`${clipped ? `\n(diff clipped at ${MAX_DIFF_CHARS} characters; read the files for the rest)` : ''}`)
+      const max = p.maxDiffChars ?? MAX_DIFF_CHARS
+      const clipped = p.diff.length > max
+      out.push(`## Changes (diff)\n\`\`\`diff\n${clipped ? p.diff.slice(0, max) : p.diff}\n\`\`\`${clipped ? `\n(diff clipped at ${max} of ${p.diff.length} characters; read the changed files for the rest. \`git diff HEAD --stat\` lists them)` : ''}`)
     }
   }
   out.push(`# Skill: ${p.skillName}\n\n${p.skillText.trim()}`)

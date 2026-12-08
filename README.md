@@ -106,6 +106,38 @@ What pi-odd does about it:
 - the tool result carries the child's own error text (`stopReason "failed: <error>"`; expand the `odd_delegate` /
   `odd_dispatch` result in the TUI to read it).
 
+### Timeouts and slow models
+
+`pi-subagents` kills a child after 30 minutes. Each role can now carry its own limits in `.odd/config.yml` (an old
+file without these keys gets the defaults):
+
+```yaml
+dispatch:
+  code-review:
+    timeout_minutes: 15    # wall-clock limit of one run
+    max_tool_calls: 25     # read-only roles: after 25 calls the child is told to finalize (hard cap = 50)
+    model: "provider/id"   # a fast, non-thinking model suits reviews
+    thinking: low          # off | minimal | low | medium | high | xhigh | max
+```
+
+Writers (`implement`) get no tool budget (pi-subagents advises against it), and the hard cap is twice the soft one because
+hitting it makes the run `tool_budget_exhausted` and loses the report. When a child **times out** (or exhausts its budget)
+ODD does not retry blindly or burn the retry counter: the task goes to `needs_input` and asks you what to do (raise the
+limits, use a faster model, shrink the change, or skip the phase). After you answer, `odd_dispatch` runs again.
+
+### Why a child can be slower than the orchestrator, even on the same model
+
+The orchestrator has a warm session (prompt cache); a child starts cold and re-sends its whole context on **every** turn.
+So ODD keeps that context small:
+
+- children are registered **lean**: `systemPromptMode: replace`, no `AGENTS.md`, no Pi skills catalog (`inherit_context: true`
+  on a role brings the project instructions back);
+- the diff in the handoff packet is clipped at `limits.max_diff_chars` (default 40000, ~10k tokens; it used to be 120000) and
+  the child reads the changed files itself when it needs more;
+- a failed run says what it did before ending, e.g. `timed_out: ... [model x, 20 turns, 26 tool calls, 962k input tokens,
+  30.0 min, 90s/turn; provider errors: 3 (rate_limited)]`, so you can tell a slow provider (high s/turn, rate limits) from a
+  child that explores too much (many turns and tool calls).
+
 ### Debug log
 
 Pi's TUI hides stderr, so the log goes to a **file**. Start Pi with the variable and read the file from another terminal:
@@ -116,8 +148,10 @@ tail -f .odd/debug.log               # in a second terminal, from the project fo
 ODD_DEBUG=1 ODD_DEBUG_FILE=/tmp/odd.log pi   # or choose the file
 ```
 
-It records each delegation request, the child's progress (current tool, tool count, turns), every raw response with its
-`status` / `error` / `exitCode`, and each failed attempt. Nothing is written when `ODD_DEBUG` is unset. Add `.odd/debug.log`
+It records each delegation request, the child's progress (`t=` seconds, turns, tool calls, the tool in flight, tokens in /
+cache-read / out, model, and `providerDiagnostics`: rate limits and retry backoff) whenever it changes plus a heartbeat every
+30 s, every raw response with its `status` / `error` / `exitCode`, and each failed attempt. A long gap between `update` lines
+means the child or the provider is waiting. Nothing is written when `ODD_DEBUG` is unset. Add `.odd/debug.log`
 to your `.gitignore`.
 
 Smoke test with a real model, in a scratch git repo:

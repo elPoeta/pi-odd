@@ -50,10 +50,10 @@ const MAX_DETAILS_CHARS = 8000
 const clip = (s: string, n = 2000) => (s.length > n ? s.slice(0, n) + '…' : s)
 
 /** Runs a child and validates its report. Every failure mode becomes a `failure` string, never a throw. */
-async function runChild(client: SubagentClient, req: RunRequest): Promise<{ report?: SubagentReport; failure?: string }> {
+async function runChild(client: SubagentClient, req: RunRequest): Promise<{ report?: SubagentReport; failure?: string; timedOut?: boolean }> {
   try {
     const res = await client.run(req)
-    if (res.stopReason !== 'completed') return { failure: `subagent ended with stopReason "${res.stopReason}"` }
+    if (res.stopReason !== 'completed') return { failure: `subagent ended with stopReason "${res.stopReason}"`, timedOut: /^(timed_out|tool_budget_exhausted)\b/.test(res.stopReason) }
     try { return { report: parseReport(res.structured) } } catch (e) { return { failure: `invalid report: ${(e as Error).message}` } }
   } catch (e) {
     return { failure: `subagent could not run: ${(e as Error).message}` }
@@ -88,10 +88,10 @@ export async function dispatchPhase(
     if (d.code === 0) diff = d.output
     else { diff = ''; diffError = `\`${cfg.diff_command}\` exited ${d.code}` }
   }
-  const prompt = buildPacket({ task, phase, skillName: skill.name, skillText: skill.text, extraSkills, role, diff, diffError })
+  const prompt = buildPacket({ task, phase, skillName: skill.name, skillText: skill.text, extraSkills, role, diff, diffError, maxDiffChars: cfg.limits.max_diff_chars })
 
   // ---- run the child; every failure mode becomes a recorded outcome
-  const { report, failure } = await runChild(deps.client, {
+  const { report, failure, timedOut } = await runChild(deps.client, {
     label: `${name}:${phase}`, prompt, outputSchema: REPORT_SCHEMA, role, roleId: `dispatch:${phase}`, signal,
   })
 
@@ -108,7 +108,13 @@ export async function dispatchPhase(
   }
 
   let input: AdvanceInput
-  if (failure) input = { outcome: 'failed', summary: failure, actor: `subagent:${phase}` }
+  if (failure && timedOut) {
+    // Retrying the same run would burn the same time again: the human decides.
+    input = {
+      outcome: 'needs_input', summary: failure, actor: `subagent:${phase}`,
+      question: `The ${phase} subagent ran out of time or tool budget (${failure}). Retrying as is will likely do the same. Options: raise dispatch.${phase}.timeout_minutes / max_tool_calls in .odd/config.yml, use a faster model (dispatch.${phase}.model, thinking: low), shrink the change under review, or skip this phase. How do you want to proceed?`,
+    }
+  } else if (failure) input = { outcome: 'failed', summary: failure, actor: `subagent:${phase}` }
   else if (verification) input = { outcome: 'failed', summary: verification, actor: `subagent:${phase}` }
   else {
     const n = report!.findings.length
@@ -215,7 +221,7 @@ export async function delegateWork(
   const before = await deps.exec('git status --porcelain', cwd)
   const pathsBefore = before.code === 0 ? parsePorcelain(before.output) : undefined
 
-  const { report, failure } = await runChild(deps.client, {
+  const { report, failure, timedOut } = await runChild(deps.client, {
     label: `${name}:${roleName}`, prompt, outputSchema: REPORT_SCHEMA, role, roleId: `delegate:${roleName}`, signal,
   })
 
@@ -223,6 +229,7 @@ export async function delegateWork(
   const evidence: string[] = []
   let outcome: DelegateReport['status'] = failure ? 'failed' : report!.status
   let summary = failure ?? report!.summary
+  if (failure && timedOut) summary += ` Do not just retry: raise delegate.${roleName}.timeout_minutes / max_tool_calls in .odd/config.yml, use a faster model (delegate.${roleName}.model), or give a narrower order.`
 
   if (report?.status === 'done') {
     if (role.require_tests && !(report.tests_command?.trim() && report.tests_result?.trim())) {

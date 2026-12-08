@@ -24,6 +24,38 @@ function repo() {
   return d
 }
 
+describe('packet size', () => {
+  const task = { frontmatter: { id: 'x', type: 'feature', title: 'X', status: 'in_progress', phase: 'code-review', review_loops: 0, step_retries: 0, blocked_by: [], done_phases: [], skipped_phases: [], created: '', updated: '' }, body: '# X\n\n## Goal\ng\n' } as any
+  const mk = (diff: string, maxDiffChars?: number) => buildPacket({ task, phase: 'code-review', skillName: 's', skillText: 'T', role: DEFAULT_CONFIG.dispatch['code-review']!, diff, maxDiffChars })
+  it('clips the diff at 40k by default, says how much was cut and how to see the rest', () => {
+    const p = mk('+x\n'.repeat(30_000))
+    expect(p).toMatch(/diff clipped at 40000 of 90000 characters/); expect(p).toContain('git diff HEAD --stat')
+    expect(p.length).toBeLessThan(45_000)
+  })
+  it('limits.max_diff_chars is configurable and validated', () => {
+    expect(mk('+x\n'.repeat(1000), 1000)).toMatch(/clipped at 1000 of 3000/)
+    expect(mk('+x\n'.repeat(10))).not.toMatch(/clipped/)
+    expect(() => parseConfig('limits:\n  max_diff_chars: 100\n')).toThrow(/max_diff_chars/)
+    expect(DEFAULT_CONFIG.limits.max_diff_chars).toBe(40000)
+  })
+})
+
+describe('config: role limits', () => {
+  it('defaults: reviews and exploration are bounded, the implementer is not', () => {
+    expect(DEFAULT_CONFIG.dispatch['code-review']).toMatchObject({ timeout_minutes: 15, max_tool_calls: 25 })
+    expect(DEFAULT_CONFIG.delegate.implement!.max_tool_calls).toBeUndefined()
+  })
+  it('an old config.yml without the new keys still gets the defaults', () => {
+    expect(parseConfig('dispatch:\n  code-review:\n    include_diff: true\n').dispatch['code-review']!.timeout_minutes).toBe(15)
+  })
+  it.each([
+    ['thinking: turbo', /thinking must be/], ['timeout_minutes: 0', /timeout_minutes/], ['max_tool_calls: 1', /max_tool_calls/], ['model: ""', /model must be/],
+  ])('rejects %s', (line, re) => expect(() => parseConfig(`dispatch:\n  verify:\n    ${line}\n`)).toThrow(re))
+  it('accepts a model and a thinking level', () => {
+    expect(parseConfig('dispatch:\n  verify:\n    model: nvidia/fast\n    thinking: low\n').dispatch.verify).toMatchObject({ model: 'nvidia/fast', thinking: 'low' })
+  })
+})
+
 describe('config', () => {
   it('default yaml parses to the default config', () => {
     const c = parseConfig(DEFAULT_CONFIG_YAML)
@@ -223,6 +255,21 @@ describe('dispatch / delegate (fake client)', () => {
     expect(bad.outcome).toBe('failed')
     const dead = await dispatchPhase({ client: fake({ stopReason: 'failed: boom', outputText: '' }), exec, builtinDirs: [BUILTIN] }, cwd, 'f', new AbortController().signal)
     expect(dead.summary).toMatch(/stopReason/); expect((await readTask(cwd, 'f')).frontmatter.phase).toBe('code-review')
+  })
+  it('a timeout asks the human instead of burning a retry', async () => {
+    const cwd = await base()
+    const out = await dispatchPhase({ client: fake({ stopReason: 'timed_out: Subagent timed out after 900000ms.', outputText: '' }), exec, builtinDirs: [BUILTIN] }, cwd, 'f', new AbortController().signal)
+    expect(out).toMatchObject({ outcome: 'needs_input', status: 'needs_input' })
+    expect(out.question).toMatch(/dispatch\.code-review\.timeout_minutes/)
+    const t = await readTask(cwd, 'f')
+    expect(t.frontmatter.step_retries).toBe(0); expect(t.frontmatter.phase).toBe('code-review')
+    const other = await base()
+    expect((await dispatchPhase({ client: fake({ stopReason: 'failed: boom', outputText: '' }), exec, builtinDirs: [BUILTIN] }, other, 'f', new AbortController().signal)).outcome).toBe('failed')
+  })
+  it('delegate timeout: the summary says not to just retry', async () => {
+    const cwd = await base()
+    const r = await delegateWork({ client: fake({ stopReason: 'timed_out: x', outputText: '' }), exec, builtinDirs: [BUILTIN] }, cwd, 'f', 'explore', 'where is x?', new AbortController().signal)
+    expect(r.status).toBe('failed'); expect(r.summary).toMatch(/Do not just retry.*delegate\.explore\.timeout_minutes/)
   })
   it('delegate: implement without test evidence fails; explore does not advance anything', async () => {
     const cwd = await base()
