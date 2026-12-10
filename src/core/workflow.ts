@@ -1,5 +1,5 @@
 /** The task state machine: phases per type, outcomes, circuit breakers. Pure functions over Task. */
-import type { OddConfig } from './config'
+import { phaseDispatch, type OddConfig } from './config'
 import {
   appendLog, appendToSection, checkItem, setNextStep, setSection, uncheckedItems, type Frontmatter, type Task,
 } from './task'
@@ -17,7 +17,7 @@ export function renderPlan(phases: string[], fm: Pick<Frontmatter, 'done_phases'
 }
 
 export function nextStepText(cfg: OddConfig, phase: string, type: string, id?: string): string {
-  if (cfg.dispatch[phase]) {
+  if (phaseDispatch(cfg, phase, type)) {
     return `Phase "${phase}" of this ${type} task runs in a clean-context subagent: call odd_dispatch${id ? ` with name "${id}"` : ''} NOW. Do not do this phase yourself and do not ask the human first.`
   }
   return `Phase "${phase}" of this ${type} task runs inline: odd_skill_load "${cfg.phase_skills[phase] ?? phase}" and follow it.`

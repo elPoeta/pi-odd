@@ -70,6 +70,19 @@ Created by `/odd-init` with every option documented. The ones that changed from 
 Models: subagents use whatever model pi-subagents resolves for them. Configure it as you would for any pi-subagents agent
 (a DeepSeek preset in Pi's settings applies the same way).
 
+Delegation is on by default. `subagents:` turns it off globally, per task type, or per phase of a type, without
+touching `dispatch`/`delegate`:
+
+```yaml
+subagents:
+  enabled: false        # every phase runs inline; odd_dispatch / odd_delegate refuse
+  by_type:
+    plan: false         # plan tasks run inline; the rest follow `enabled`
+  phases:               # wins over `dispatch`; `true` needs dispatch.<phase> to exist
+    hotfix:
+      code-review: false  # subagent for feature/refactor, inline for hotfix
+```
+
 ## Layout
 
 ```
@@ -106,24 +119,23 @@ What pi-odd does about it:
 - the tool result carries the child's own error text (`stopReason "failed: <error>"`; expand the `odd_delegate` /
   `odd_dispatch` result in the TUI to read it).
 
-### Timeouts and slow models
+### Timeouts, tool budgets and models (all opt-in)
 
-`pi-subagents` kills a child after 30 minutes. Each role can now carry its own limits in `.odd/config.yml` (an old
-file without these keys gets the defaults):
+By default **nothing limits a child except pi-subagents' own 30-minute timeout**: no tool budget, no custom timeout.
+Each role can opt in to limits in `.odd/config.yml`:
 
 ```yaml
 dispatch:
   code-review:
-    timeout_minutes: 15    # wall-clock limit of one run
-    max_tool_calls: 25     # read-only roles: after 25 calls the child is told to finalize (hard cap = 50)
-    model: "provider/id"   # a fast, non-thinking model suits reviews
+    timeout_minutes: 45    # wall-clock limit of one run
+    max_tool_calls: 60     # read-only roles: after 60 calls the child is told to finalize; at 120 its read tools are blocked
+    model: "provider/id"   # prefer agentOverrides in Pi's settings.json (see below)
     thinking: low          # off | minimal | low | medium | high | xhigh | max
 ```
 
-Writers (`implement`) get no tool budget (pi-subagents advises against it), and the hard cap is twice the soft one because
-hitting it makes the run `tool_budget_exhausted` and loses the report. When a child **times out** (or exhausts its budget)
-ODD does not retry blindly or burn the retry counter: the task goes to `needs_input` and asks you what to do (raise the
-limits, use a faster model, shrink the change, or skip the phase). After you answer, `odd_dispatch` runs again.
+Use `max_tool_calls` with care: it makes a child stop exploring, which hurts on big projects. It is never applied to
+writers (`implement`). When a child **times out** (or exhausts a budget) ODD does not retry blindly or burn the retry
+counter: the task goes to `needs_input` and asks you what to do. After you answer, `odd_dispatch` runs again.
 
 ### Why a child can be slower than the orchestrator, even on the same model
 
@@ -137,6 +149,15 @@ So ODD keeps that context small:
 - a failed run says what it did before ending, e.g. `timed_out: ... [model x, 20 turns, 26 tool calls, 962k input tokens,
   30.0 min, 90s/turn; provider errors: 3 (rate_limited)]`, so you can tell a slow provider (high s/turn, rate limits) from a
   child that explores too much (many turns and tool calls).
+
+### `Structured output validation failed: root: must be object`
+
+The child's `structured_output` tool validates the raw `value` against the report schema (root: object). This message means
+the model sent something that is not an object, usually the JSON **as a string** (double-encoding, a known weakness of some
+models). It is a recoverable tool error: the child can call the tool again. ODD reduces it by saying "pass an object, never
+a string" in the schema description, in the handoff packet and in the child's system prompt. If a model still does it
+often, give that role a more reliable tool-calling model (`agentOverrides` in Pi's `settings.json`). Only if the child never
+gets a valid call does the run end `structured_output_failed`.
 
 ### Debug log
 

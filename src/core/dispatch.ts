@@ -1,4 +1,4 @@
-import { skillFor, type OddConfig, type RoleConfig } from './config'
+import { phaseDispatch, skillFor, subagentsEnabled, type OddConfig, type RoleConfig } from './config'
 import { REPORT_SCHEMA, parseReport, toAdvanceInput, type SubagentReport } from './contract'
 import type { ExecFn } from './exec'
 import { buildPacket } from './packet'
@@ -39,8 +39,22 @@ export interface DispatchReport {
   findings: number
 }
 
-export function phaseMode(cfg: OddConfig, phase: string): 'subagent' | 'inline' {
-  return cfg.dispatch[phase] ? 'subagent' : 'inline'
+export function phaseMode(cfg: OddConfig, phase: string, type?: string): 'subagent' | 'inline' {
+  return phaseDispatch(cfg, phase, type) ? 'subagent' : 'inline'
+}
+
+/** Throws before any child runs when delegation is switched off for this task type. */
+export function assertSubagentsEnabled(cfg: OddConfig, type: string): void {
+  if (!subagentsEnabled(cfg, type)) {
+    throw new Error(`Subagents are disabled for ${type} tasks (subagents.enabled / subagents.by_type in .odd/config.yml). Run the work inline instead of odd_dispatch / odd_delegate.`)
+  }
+}
+
+/** Throws when this phase must run inline for this task type (no role, or switched off in subagents.phases). */
+export function assertDispatchable(cfg: OddConfig, phase: string, type: string): void {
+  if (!cfg.dispatch[phase] || !phaseDispatch(cfg, phase, type)) {
+    throw new Error(`Phase "${phase}" does not run in a subagent for ${type} tasks (dispatch.${phase} / subagents.phases in .odd/config.yml). Run it inline.`)
+  }
 }
 
 /** Where a phase's full report lands in the task file. */
@@ -75,6 +89,8 @@ export async function dispatchPhase(
   if (status !== 'todo' && status !== 'in_progress') {
     throw new Error(`Task "${name}" is ${status}; dispatch only works on todo/in_progress tasks`)
   }
+  assertSubagentsEnabled(cfg, task.frontmatter.type)
+  assertDispatchable(cfg, phase, task.frontmatter.type)
   const role = cfg.dispatch[phase]
   if (!role) throw new Error(`Phase "${phase}" is not dispatchable (no dispatch.${phase} in config). Run it inline.`)
   const skill = await loadResolvedSkill(cwd, cfg, skillFor(cfg, phase), { builtinDirs: deps.builtinDirs })
@@ -205,6 +221,7 @@ export async function delegateWork(
   if (status !== 'todo' && status !== 'in_progress') {
     throw new Error(`Task "${name}" is ${status}; delegation only works on todo/in_progress tasks`)
   }
+  assertSubagentsEnabled(cfg, task.frontmatter.type)
   const role = cfg.delegate[roleName]
   if (!role) throw new Error(`Unknown delegate role "${roleName}". Available: ${Object.keys(cfg.delegate).join(', ') || 'none'}`)
   const text = order.trim()

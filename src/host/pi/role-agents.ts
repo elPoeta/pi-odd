@@ -47,6 +47,7 @@ const RULES = [
   'Deliver your result through the structured output (the report contract in the packet). Do not claim a test passed unless you ran it.',
   'Use ls or find to list a directory: read is for files only and fails on a directory.',
   'Submit the structured report as your LAST step, alone: only after every other tool call has returned, never in the same turn as other tool calls.',
+  'The `value` of structured_output is a JSON OBJECT, passed as an object: never a string containing JSON (that fails with "root: must be object"), never an array, no code fences.',
 ].join('\n')
 
 export interface RuntimeAgentDefinition {

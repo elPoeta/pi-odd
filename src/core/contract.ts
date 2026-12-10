@@ -4,6 +4,9 @@ import { REVIEW_PHASES, type AdvanceInput } from './workflow'
 export const REPORT_STATUSES = ['done', 'failed', 'needs_input', 'blocked'] as const
 export const REPORT_SCHEMA = {
   type: 'object',
+  // The model sees this as the description of structured_output's `value`. Some models double-encode it as a JSON string,
+  // which pi-subagents rejects with "root: must be object".
+  description: 'The report, passed directly as a JSON OBJECT. Never a string that contains JSON, never an array, never wrapped in code fences.',
   properties: {
     status: { type: 'string', enum: [...REPORT_STATUSES], description: 'done | failed | needs_input | blocked' },
     summary: { type: 'string', description: 'One to three lines: what happened and why.' },

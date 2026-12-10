@@ -50,7 +50,7 @@ export function buildPacket(p: PacketInput): string {
   out.push(
     '# How to report\n\nDeliver your result ONLY through the structured output. Fields: ' +
     Object.keys(REPORT_SCHEMA.properties).join(', ') +
-    '. Required: status, summary. Use verdict only for code-review and verify. Report only what you saw; never claim a test passed that you did not run.',
+    '. Required: status, summary. Use verdict only for code-review and verify. The `value` you pass to structured_output must be a JSON object itself: not a string containing JSON, not an array, no code fences. Report only what you saw; never claim a test passed that you did not run.',
   )
   return out.join('\n\n') + '\n'
 }

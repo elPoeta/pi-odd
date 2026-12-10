@@ -209,6 +209,9 @@ describe('a failed run explains itself', () => {
 })
 
 describe('lean child definition', () => {
+  it('the child prompt warns against double-encoding the report', () => {
+    expect(definitionFor('delegate:explore', { readonly: true, tool_deny: [], allow_shell: false } as any).systemPrompt).toMatch(/JSON OBJECT.*never a string containing JSON/)
+  })
   const ROLE2: any = { readonly: true, tool_deny: [], allow_shell: false }
   it('replaces the base prompt and inherits nothing by default', () => {
     expect(definitionFor('dispatch:code-review', ROLE2)).toMatchObject({ systemPromptMode: 'replace', inheritProjectContext: false, inheritGlobalContext: false, inheritSkills: false })

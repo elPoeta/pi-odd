@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { commitForTask, isSecretLike, parsePorcelainZ } from '../../src/core/commit'
-import { DEFAULT_CONFIG, parseConfig, DEFAULT_CONFIG_YAML } from '../../src/core/config'
-import { parseReport, toAdvanceInput } from '../../src/core/contract'
-import { delegateWork, dispatchPhase, type SubagentClient } from '../../src/core/dispatch'
+import { DEFAULT_CONFIG, mergeConfig, parseConfig, DEFAULT_CONFIG_YAML } from '../../src/core/config'
+import { REPORT_SCHEMA, parseReport, toAdvanceInput } from '../../src/core/contract'
+import { delegateWork, dispatchPhase, phaseMode, type SubagentClient } from '../../src/core/dispatch'
 import { buildPacket } from '../../src/core/packet'
 import { resolveProject } from '../../src/core/project'
 import { checkRegistry, loadResolvedSkill, scanRegistry } from '../../src/core/registry'
@@ -41,12 +41,15 @@ describe('packet size', () => {
 })
 
 describe('config: role limits', () => {
-  it('defaults: reviews and exploration are bounded, the implementer is not', () => {
-    expect(DEFAULT_CONFIG.dispatch['code-review']).toMatchObject({ timeout_minutes: 15, max_tool_calls: 25 })
-    expect(DEFAULT_CONFIG.delegate.implement!.max_tool_calls).toBeUndefined()
+  it('no tool budget and no timeout by default: exploration of big projects is not limited', () => {
+    for (const r of [...Object.values(DEFAULT_CONFIG.dispatch), ...Object.values(DEFAULT_CONFIG.delegate)]) {
+      expect(r.max_tool_calls).toBeUndefined(); expect(r.timeout_minutes).toBeUndefined()
+    }
+    const yaml = parseConfig(DEFAULT_CONFIG_YAML)
+    for (const r of [...Object.values(yaml.dispatch), ...Object.values(yaml.delegate)]) expect(r.max_tool_calls).toBeUndefined()
   })
-  it('an old config.yml without the new keys still gets the defaults', () => {
-    expect(parseConfig('dispatch:\n  code-review:\n    include_diff: true\n').dispatch['code-review']!.timeout_minutes).toBe(15)
+  it('they are still available as opt-in', () => {
+    expect(parseConfig('dispatch:\n  code-review:\n    max_tool_calls: 60\n    timeout_minutes: 45\n').dispatch['code-review']).toMatchObject({ max_tool_calls: 60, timeout_minutes: 45 })
   })
   it.each([
     ['thinking: turbo', /thinking must be/], ['timeout_minutes: 0', /timeout_minutes/], ['max_tool_calls: 1', /max_tool_calls/], ['model: ""', /model must be/],
@@ -66,6 +69,42 @@ describe('config', () => {
   })
   it('rejects a dispatch entry that is not a phase', () => {
     expect(() => parseConfig('dispatch:\n  nope: {}\n')).toThrow(/not a phase/)
+  })
+  it('subagents are on by default and can be switched off globally or per task type', () => {
+    expect(parseConfig('').subagents).toEqual({ enabled: true, by_type: {}, phases: {} })
+    expect(parseConfig('subagents:\n  enabled: false\n').subagents.enabled).toBe(false)
+    expect(parseConfig('subagents:\n  by_type:\n    plan: false\n').subagents).toEqual({ enabled: true, by_type: { plan: false }, phases: {} })
+    expect(parseConfig(DEFAULT_CONFIG_YAML).subagents.enabled).toBe(true)
+    expect(DEFAULT_CONFIG.subagents.by_type).toEqual({})
+  })
+  it('rejects a bad subagents switch', () => {
+    expect(() => parseConfig('subagents:\n  enabled: nope\n')).toThrow(/subagents\.enabled/)
+    expect(() => parseConfig('subagents:\n  by_type:\n    nope: false\n')).toThrow(/not a task type/)
+    expect(() => parseConfig('subagents:\n  by_type:\n    feature: nope\n')).toThrow(/must be true or false/)
+  })
+  it('phase mode honors the global and per-type switches', () => {
+    expect(phaseMode(parseConfig(''), 'code-review', 'feature')).toBe('subagent')
+    expect(phaseMode(parseConfig('subagents:\n  enabled: false\n'), 'code-review', 'feature')).toBe('inline')
+    const byType = mergeConfig({ subagents: { by_type: { plan: false } } })
+    expect(phaseMode(byType, 'code-review', 'plan')).toBe('inline')
+    expect(phaseMode(byType, 'code-review', 'hotfix')).toBe('subagent')
+  })
+  it('per-type phase overrides win over dispatch', () => {
+    const c = parseConfig('subagents:\n  phases:\n    feature:\n      code-review: false\n    hotfix:\n      verify: true\n')
+    expect(phaseMode(c, 'code-review', 'feature')).toBe('inline')
+    expect(phaseMode(c, 'code-review', 'hotfix')).toBe('subagent')
+    expect(phaseMode(c, 'verify', 'hotfix')).toBe('subagent')
+    expect(parseConfig(DEFAULT_CONFIG_YAML).subagents.phases).toEqual({})
+  })
+  it('turns a phase on for a type once the phase has a role', () => {
+    const c = parseConfig('dispatch:\n  pair:\n    readonly: false\n    allow_shell: true\nsubagents:\n  phases:\n    feature:\n      pair: true\n')
+    expect(phaseMode(c, 'pair', 'feature')).toBe('subagent')
+    expect(() => parseConfig('subagents:\n  phases:\n    feature:\n      pair: true\n')).toThrow(/needs a role/)
+  })
+  it('rejects a bad subagents.phases entry', () => {
+    expect(() => parseConfig('subagents:\n  phases:\n    nope:\n      story: false\n')).toThrow(/not a task type/)
+    expect(() => parseConfig('subagents:\n  phases:\n    hotfix:\n      story: false\n')).toThrow(/not a phase of the hotfix workflow/)
+    expect(() => parseConfig('subagents:\n  phases:\n    feature:\n      code-review: nope\n')).toThrow(/must be true or false/)
   })
 })
 
@@ -158,6 +197,19 @@ describe('store + workflow', () => {
   })
 })
 const readTaskSync = (cwd: string, name: string) => parseTask(readFileSync(join(cwd, '.odd', 'tasks', `${name}.md`), 'utf8'))
+
+describe('structured output contract', () => {
+  it('tells the model, at three levels, that the report is an object and not a JSON string', () => {
+    expect(REPORT_SCHEMA.type).toBe('object')
+    expect(REPORT_SCHEMA.description).toMatch(/JSON OBJECT.*Never a string/)
+    const p = buildPacket({ task: { frontmatter: { id: 'x', type: 'feature', title: 'X', status: 'in_progress', phase: 'verify', review_loops: 0, step_retries: 0, blocked_by: [], done_phases: [], skipped_phases: [], created: '', updated: '' }, body: '# X\n\n## Goal\ng\n' } as any, phase: 'verify', skillName: 's', skillText: 'T', role: DEFAULT_CONFIG.dispatch.verify! })
+    expect(p).toMatch(/must be a JSON object itself: not a string containing JSON/)
+  })
+  it('the schema still accepts exactly what parseReport accepts', () => {
+    expect(Object.keys(REPORT_SCHEMA.properties)).toEqual(['status', 'summary', 'question', 'verdict', 'findings', 'decisions', 'files_touched', 'tests_command', 'tests_result', 'details'])
+    expect(REPORT_SCHEMA.required).toEqual(['status', 'summary'])
+  })
+})
 
 describe('contract', () => {
   it('parses strictly', () => {
@@ -278,5 +330,21 @@ describe('dispatch / delegate (fake client)', () => {
     const ok = await delegateWork({ client: fake(report({ tests_command: 'npm test', tests_result: '3 passed' })), exec, builtinDirs: [BUILTIN] }, cwd, 'f', 'implement', 'do x', new AbortController().signal)
     expect(ok.status).toBe('done'); expect(ok.tests).toEqual({ command: 'npm test', result: '3 passed' })
     expect((await readTask(cwd, 'f')).frontmatter.phase).toBe('code-review')
+  })
+  it('subagents off for the task type: odd_dispatch and odd_delegate refuse and change nothing', async () => {
+    const cwd = await base()
+    writeFileSync(join(cwd, '.odd', 'config.yml'), 'subagents:\n  by_type:\n    feature: false\n')
+    await expect(dispatchPhase({ client: fake(report({})), exec, builtinDirs: [BUILTIN] }, cwd, 'f', new AbortController().signal)).rejects.toThrow(/disabled for feature/)
+    await expect(delegateWork({ client: fake(report({})), exec, builtinDirs: [BUILTIN] }, cwd, 'f', 'explore', 'x', new AbortController().signal)).rejects.toThrow(/disabled for feature/)
+    const t = await readTask(cwd, 'f')
+    expect(t.frontmatter.phase).toBe('code-review'); expect(t.frontmatter.step_retries).toBe(0)
+  })
+  it('per-type phase override: odd_dispatch is refused where the phase is forced inline', async () => {
+    const cwd = await base()
+    await createTask(cwd, { name: 'h', type: 'hotfix', phase: 'code-review', goal: 'g' })
+    writeFileSync(join(cwd, '.odd', 'config.yml'), 'subagents:\n  phases:\n    hotfix:\n      code-review: false\n')
+    await expect(dispatchPhase({ client: fake(report({})), exec, builtinDirs: [BUILTIN] }, cwd, 'h', new AbortController().signal)).rejects.toThrow(/does not run in a subagent for hotfix/)
+    const out = await dispatchPhase({ client: fake(report({ verdict: 'approve' })), exec, builtinDirs: [BUILTIN] }, cwd, 'f', new AbortController().signal)
+    expect(out.outcome).toBe('done')
   })
 })

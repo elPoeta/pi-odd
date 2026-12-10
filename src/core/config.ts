@@ -1,5 +1,5 @@
 import { parse } from 'yaml'
-import type { TaskType } from './task'
+import { TASK_TYPES, type TaskType } from './task'
 
 /** How one phase is dispatched to a clean-context subagent. */
 export interface RoleConfig {
@@ -33,9 +33,9 @@ export interface RoleConfig {
   thinking?: string
   /** Let the child inherit AGENTS.md / CLAUDE.md and Pi's skills catalog in its system prompt. Default false: a lean prompt is faster. */
   inherit_context?: boolean
-  /** Wall-clock limit for one run of the child, in minutes (pi-subagents' own default is 30). */
+  /** Wall-clock limit for one run of the child, in minutes. Default: not set (pi-subagents' own 30). */
   timeout_minutes?: number
-  /** Read-only roles only: after this many tool calls the child is told to finalize (hard cap is twice this). */
+  /** OFF by default. Read-only roles only: after this many tool calls the child is told to finalize, and at twice that its read tools are blocked. Limits exploration of big projects. */
   max_tool_calls?: number
 }
 
@@ -77,6 +77,16 @@ export interface GuardsConfig {
   nudge_dispatch: boolean
 }
 
+/** Global and per-task-type switch for running phases in clean-context subagents. */
+export interface SubagentsConfig {
+  /** false: every phase runs inline, whatever `dispatch` and `delegate` say. */
+  enabled: boolean
+  /** Per task type override of `enabled`. A type missing here follows `enabled`. */
+  by_type: Partial<Record<TaskType, boolean>>
+  /** Per task type, per phase override of `dispatch`. `true` needs `dispatch.<phase>`; a missing phase follows `dispatch`. */
+  phases: Partial<Record<TaskType, Record<string, boolean>>>
+}
+
 export interface OddConfig {
   version: number
   /** manual = ask the human between phases; auto = only for low-risk phases. */
@@ -92,6 +102,8 @@ export interface OddConfig {
   dispatch: Record<string, RoleConfig>
   /** Units of work an agent hands to a clean-context subagent without leaving its phase (odd_delegate). */
   delegate: Record<string, RoleConfig>
+  /** Global and per-task-type switch over `dispatch` and `delegate`. */
+  subagents: SubagentsConfig
   /** Map a phase to a skill with a different name (use your own skills without renaming them). */
   phase_skills: Record<string, string>
   /** Command whose stdout is the change set handed to reviewers. */
@@ -134,13 +146,14 @@ export const DEFAULT_CONFIG: OddConfig = {
   review_loopback: { plan: 'grill', feature: 'pair', hotfix: 'fix', refactor: 'refactor' },
   skills_paths: [...DEFAULT_SKILLS_PATHS],
   dispatch: {
-    'code-review': { ...ROLE_DEFAULTS, include_diff: true, skills: ['testing'], timeout_minutes: 15, max_tool_calls: 25 },
-    verify: { ...ROLE_DEFAULTS, allow_shell: true, timeout_minutes: 20 },
+    'code-review': { ...ROLE_DEFAULTS, include_diff: true, skills: ['testing'] },
+    verify: { ...ROLE_DEFAULTS, allow_shell: true },
   },
   delegate: {
     implement: { ...ROLE_DEFAULTS, readonly: false, allow_shell: true, skills: ['tdd', 'testing'], require_tests: true },
-    explore: { ...ROLE_DEFAULTS, readonly: true, allow_shell: false, timeout_minutes: 10, max_tool_calls: 25 },
+    explore: { ...ROLE_DEFAULTS, readonly: true, allow_shell: false },
   },
+  subagents: { enabled: true, by_type: {}, phases: {} },
   phase_skills: {},
   diff_command: 'git diff HEAD',
   memory: { enabled: false, scope: 'project', max_item_chars: 1500, recall_limit: 5 },
@@ -180,6 +193,10 @@ skills_paths:           # precedence: first match wins (ODD project > project > 
 # phase_skills:         # use your own skills under other names: phase -> skill name
 #   grill: grill-me
 diff_command: git diff HEAD   # change set embedded in the reviewer's handoff packet
+subagents:              # whether phases may run in clean-context subagents at all
+  enabled: true         # false = every phase runs inline, whatever dispatch/delegate say
+  by_type: {}           # per task type: plan | feature | hotfix | refactor, e.g. {plan: false}
+  phases: {}            # per type, per phase override of dispatch, e.g. {hotfix: {code-review: false}}
 dispatch:               # phases run in a clean-context subagent; others run inline
   code-review:
     readonly: true      # hides write/edit/shell/delegation/odd tools from the child
@@ -188,15 +205,15 @@ dispatch:               # phases run in a clean-context subagent; others run inl
     # tool_deny: []     # extra tools to hide
     # memory: none      # only "none" works with pi-subagents (children load no extensions)
     # verify_command: "" # orchestrator-run check after the child reports done
-    timeout_minutes: 15 # wall-clock limit of one run (pi-subagents' default is 30); a timeout asks YOU what to do
-    max_tool_calls: 25  # read-only roles: after this many tool calls the child is told to wrap up (hard cap = 2x)
+    # timeout_minutes: 30 # wall-clock limit of one run (default: pi-subagents' own 30); a timeout asks YOU what to do
+    # max_tool_calls: 60  # OFF by default. Read-only roles: after this many tool calls the child is told to wrap up and,
+    #                     # at twice that, its read tools are blocked. It limits exploration of big projects: opt in only if needed
     # model: "provider/id" # a fast, non-thinking model suits reviews
     # thinking: low     # off | minimal | low | medium | high | xhigh | max
   verify:
     readonly: true      # no write/edit tools...
     allow_shell: true   # ...but it may run commands to observe behavior (curl, the app, the CLI)
     include_diff: false # it judges behavior, not the diff
-    timeout_minutes: 20
   # to disable: set a phase to null, e.g.  code-review: null
 commit:                 # odd_commit, used by the commit skill after YOU approve the exact messages and files
   phases: [ship]        # commits are only allowed while the task is in these phases
@@ -219,8 +236,8 @@ delegate:               # units of work handed to a clean-context subagent witho
     # verify_command: "" # orchestrator-run check after the child reports done (e.g. your test command)
   explore:
     readonly: true      # reads and searches only; returns a compact answer with file:line references
-    timeout_minutes: 10
-    max_tool_calls: 25
+    # timeout_minutes: 30
+    # max_tool_calls: 60 # OFF by default; see dispatch.code-review
 memory:                 # Engram integration (opt-in, needs the gentle-engram Pi package). The task md stays the source of truth.
   enabled: false
   scope: project        # project | personal
@@ -230,10 +247,11 @@ memory:                 # Engram integration (opt-in, needs the gentle-engram Pi
 `
 
 type RawRoles = Record<string, Partial<RoleConfig> | null>
-type RawConfig = Partial<Omit<OddConfig, 'dispatch' | 'delegate' | 'memory' | 'guards' | 'limits' | 'commit'>> & {
+type RawConfig = Partial<Omit<OddConfig, 'dispatch' | 'delegate' | 'memory' | 'guards' | 'limits' | 'commit' | 'subagents'>> & {
   limits?: Partial<OddConfig['limits']>
   dispatch?: RawRoles
   delegate?: RawRoles
+  subagents?: Partial<SubagentsConfig>
   memory?: Partial<MemoryConfig>
   guards?: Partial<GuardsConfig>
   commit?: Partial<CommitConfig>
@@ -260,6 +278,12 @@ export function mergeConfig(user: RawConfig | null | undefined): OddConfig {
     review_loopback: { ...DEFAULT_CONFIG.review_loopback, ...(u.review_loopback ?? {}) },
     dispatch,
     delegate,
+    subagents: {
+      ...DEFAULT_CONFIG.subagents,
+      ...(u.subagents ?? {}),
+      by_type: { ...DEFAULT_CONFIG.subagents.by_type, ...(u.subagents?.by_type ?? {}) },
+      phases: { ...DEFAULT_CONFIG.subagents.phases, ...(u.subagents?.phases ?? {}) },
+    },
     phase_skills: { ...DEFAULT_CONFIG.phase_skills, ...(u.phase_skills ?? {}) },
     memory: { ...DEFAULT_CONFIG.memory, ...(u.memory ?? {}) },
     guards: { ...DEFAULT_CONFIG.guards, ...(u.guards ?? {}) },
@@ -328,6 +352,24 @@ export function validateConfig(cfg: OddConfig): void {
     if (typeof g[k] !== 'boolean') throw new Error(`guards.${k} must be true or false`)
   }
   if (!strings(g.readonly_phases) && !(Array.isArray(g.readonly_phases) && g.readonly_phases.length === 0)) throw new Error('guards.readonly_phases must be a list of phase names')
+  const s = cfg.subagents
+  if (typeof s.enabled !== 'boolean') throw new Error('subagents.enabled must be true or false')
+  if (typeof s.by_type !== 'object' || s.by_type === null || Array.isArray(s.by_type)) throw new Error('subagents.by_type must map a task type to true or false')
+  for (const [type, on] of Object.entries(s.by_type)) {
+    if (!(TASK_TYPES as readonly string[]).includes(type)) throw new Error(`subagents.by_type."${type}" is not a task type (${TASK_TYPES.join(', ')})`)
+    if (typeof on !== 'boolean') throw new Error(`subagents.by_type."${type}" must be true or false`)
+  }
+  if (typeof s.phases !== 'object' || s.phases === null || Array.isArray(s.phases)) throw new Error('subagents.phases must map a task type to a phase map')
+  for (const [type, phases] of Object.entries(s.phases)) {
+    if (!(TASK_TYPES as readonly string[]).includes(type)) throw new Error(`subagents.phases."${type}" is not a task type (${TASK_TYPES.join(', ')})`)
+    if (typeof phases !== 'object' || phases === null || Array.isArray(phases)) throw new Error(`subagents.phases."${type}" must map a phase to true or false`)
+    const workflow = cfg.workflows[type as TaskType] ?? []
+    for (const [phase, on] of Object.entries(phases)) {
+      if (!workflow.includes(phase)) throw new Error(`subagents.phases."${type}"."${phase}" is not a phase of the ${type} workflow`)
+      if (typeof on !== 'boolean') throw new Error(`subagents.phases."${type}"."${phase}" must be true or false`)
+      if (on && !cfg.dispatch[phase]) throw new Error(`subagents.phases."${type}"."${phase}": true needs a role; define dispatch."${phase}" first`)
+    }
+  }
   const m = cfg.memory
   if (m.scope !== 'project' && m.scope !== 'personal') throw new Error('memory.scope must be "project" or "personal"')
   if (!Number.isInteger(m.max_item_chars) || m.max_item_chars < 200) throw new Error('memory.max_item_chars must be an integer >= 200')
@@ -337,4 +379,17 @@ export function validateConfig(cfg: OddConfig): void {
 /** Name of the skill that runs a phase: the mapped one, else the phase name itself. */
 export function skillFor(cfg: OddConfig, phase: string): string {
   return cfg.phase_skills[phase] ?? phase
+}
+
+/** Whether a phase of this task type may run in a clean-context subagent. */
+export function subagentsEnabled(cfg: OddConfig, type?: string): boolean {
+  if (!cfg.subagents.enabled) return false
+  return !(type && cfg.subagents.by_type[type as TaskType] === false)
+}
+
+/** Whether `phase` of `type` runs in a subagent: the per-type override wins, then `dispatch`. */
+export function phaseDispatch(cfg: OddConfig, phase: string, type?: string): boolean {
+  if (!subagentsEnabled(cfg, type)) return false
+  const override = type ? cfg.subagents.phases[type as TaskType]?.[phase] : undefined
+  return override ?? !!cfg.dispatch[phase]
 }

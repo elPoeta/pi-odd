@@ -16,8 +16,8 @@ import { StringEnum } from '@earendil-works/pi-ai'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext } from '@earendil-works/pi-coding-agent'
 import { Type, type TSchema } from 'typebox'
 import { CommitError, commitForTask, formatCommit } from '../../core/commit'
-import { skillFor } from '../../core/config'
-import { delegateWork, dispatchPhase, formatDelegateReport, formatReport, phaseMode } from '../../core/dispatch'
+import { phaseDispatch, skillFor, subagentsEnabled } from '../../core/config'
+import { assertDispatchable, assertSubagentsEnabled, delegateWork, dispatchPhase, formatDelegateReport, formatReport, phaseMode } from '../../core/dispatch'
 import { defaultExec } from '../../core/exec'
 import {
   assertCapturable, formatCapture, formatMemoryStatus, formatRecall, missingMemoryTools, planCapture, planRecall, recordCapture, type CapturePlan,
@@ -153,7 +153,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         const task = await readTask(cwd, activeTask, rootDir)
         const fm = task.frontmatter
         if (fm.status !== 'in_progress' && fm.status !== 'todo') return
-        if (!cfg.dispatch[fm.phase] || (await unresolvedBlockers(cwd, task, rootDir)).length) return
+        if (!phaseDispatch(cfg, fm.phase, fm.type) || (await unresolvedBlockers(cwd, task, rootDir)).length) return
         const key = `${fm.id}|${fm.phase}|${fm.review_loops}|${fm.step_retries}`
         if (nudged.has(key)) return
         nudged.add(key)
@@ -272,7 +272,7 @@ export function createOddExtension(opts: OddOptions = {}) {
       async (a, r) => {
         const t = await readTask(r.cwd, a.name!, rootDir)
         const cfg = await loadConfig(r.cwd, rootDir)
-        const mode = phaseMode(cfg, t.frontmatter.phase)
+        const mode = phaseMode(cfg, t.frontmatter.phase, t.frontmatter.type)
         const skillName = skillFor(cfg, t.frontmatter.phase)
         const hint = mode === 'subagent' ? 'call odd_dispatch to run it in a clean-context subagent' : `run it inline: call odd_skill_load with "${skillName}" and follow it`
         let skillInfo = `skill=MISSING "${skillName}" (tell the human; do not change the task state; see /odd-skills check)`
@@ -281,7 +281,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         const blocked = blockers.length ? `\n[odd] BLOCKED by ${formatBlockers(blockers)}. Do not work on this task; pick a ready one (odd_task_list), or odd_task_unblock if the dependency is no longer needed.` : ''
         const over = cfg.limits.delegate_over_files
         const roles = Object.keys(cfg.delegate)
-        const budget = mode === 'inline' && roles.length
+        const budget = mode === 'inline' && roles.length && subagentsEnabled(cfg, t.frontmatter.type)
           ? `\n[odd] context budget: keep your context for decisions. ` + (over === 0
             ? 'Delegate every implementation step with odd_delegate (role implement) and every exploration over 3 files (role explore).'
             : `Delegate with odd_delegate (roles: ${roles.join(', ')}) when a step touches more than ${over} files, or when understanding the code means reading more than 3.`)
@@ -300,7 +300,10 @@ export function createOddExtension(opts: OddOptions = {}) {
         await assertNotBlocked(r.cwd, a.name!)
         // Fail BEFORE touching the task when pi-subagents is missing: that is a setup problem, not a failed attempt.
         const cfg = await loadConfig(r.cwd, rootDir)
-        const phase = (await readTask(r.cwd, a.name!, rootDir)).frontmatter.phase
+        const fm = (await readTask(r.cwd, a.name!, rootDir)).frontmatter
+        assertSubagentsEnabled(cfg, fm.type)
+        assertDispatchable(cfg, fm.phase, fm.type)
+        const phase = fm.phase
         const role = cfg.dispatch[phase]
         if (role) getAgents().ensure(`dispatch:${phase}`, role)
         const client = createPiSubagentsClient(pi, { cwd: r.cwd }, getAgents())
@@ -312,7 +315,9 @@ export function createOddExtension(opts: OddOptions = {}) {
       { name: str(), role: str(), order: str() },
       async (a, r) => {
         await assertNotBlocked(r.cwd, a.name!)
-        const role = (await loadConfig(r.cwd, rootDir)).delegate[a.role!]
+        const cfg = await loadConfig(r.cwd, rootDir)
+        assertSubagentsEnabled(cfg, (await readTask(r.cwd, a.name!, rootDir)).frontmatter.type)
+        const role = cfg.delegate[a.role!]
         if (role) getAgents().ensure(`delegate:${a.role}`, role)
         const client = createPiSubagentsClient(pi, { cwd: r.cwd }, getAgents())
         return formatDelegateReport(await delegateWork({ client, exec: defaultExec, builtinDirs }, r.cwd, a.name!, a.role!, a.order!, abortable(r.signal), rootDir))
