@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createOddExtension } from '../../src/host/pi/index'
-import { DELEGATION_EVENTS } from '../../src/host/pi/subagent-client'
-import { RUNTIME_AGENT_REGISTER_EVENT } from '../../src/host/pi/role-agents'
 
 const BUILTIN = join(__dirname, '..', '..', 'builtin-skills')
 
@@ -40,10 +38,10 @@ function project() {
   return d
 }
 
-async function boot(flags: Record<string, unknown> = {}) {
+async function boot(flags: Record<string, unknown> = {}, clientFactory?: (args: { cwd: string; defaultModel?: string }) => any) {
   const cwd = project()
   const f = fakePi(flags)
-  createOddExtension({ builtinDirs: [BUILTIN], home: mkdtempSync(join(tmpdir(), 'oddh-')) })(f.pi)
+  createOddExtension({ builtinDirs: [BUILTIN], home: mkdtempSync(join(tmpdir(), 'oddh-')), clientFactory })(f.pi)
   const ctx: any = { cwd, hasUI: false, sessionManager: { getEntries: () => f.entries }, isIdle: () => true, ui: { notify: () => undefined } }
   const call = async (name: string, params: Record<string, unknown> = {}, c: any = ctx) => {
     const r = await f.tools.get(name).execute('id', params, undefined, undefined, c)
@@ -168,31 +166,27 @@ describe('/odd-resume', () => {
   })
 })
 
-describe('odd_dispatch over a fake pi-subagents', () => {
-  function respond(b: Awaited<ReturnType<typeof boot>>, report: object, seen: any[]) {
-    b.events.on(RUNTIME_AGENT_REGISTER_EVENT, (p: any) => { p.result = { ok: true, registration: { dispose() {} } } })
-    b.events.on(DELEGATION_EVENTS.request, (req: any) => {
-      seen.push(req)
-      queueMicrotask(() => b.events.emit(DELEGATION_EVENTS.response, { requestId: req.requestId, ownerRunId: req.ownerRunId, nodeId: req.nodeId, status: 'completed', result: report }))
-    })
-  }
-  it('runs code-review in the child, records it and advances; the child gets a read-only agent', async () => {
-    const b = await boot(); const seen: any[] = []
+describe('odd_dispatch over a fake session client', () => {
+  it('runs code-review through an injected session client, records it and advances', async () => {
+    const requests: any[] = []
+    const factory = () => ({ run: async (req: any) => { requests.push(req); return { stopReason: 'completed', structured: { status: 'done', summary: 'clean', verdict: 'approve', details: '### Review\nno findings' }, outputText: '' } } })
+    const b = await boot({}, factory as any)
     await b.call('odd_task_create', { name: 'feat-a', type: 'feature', phase: 'code-review', goal: 'g' })
-    const regs: any[] = []; b.events.on(RUNTIME_AGENT_REGISTER_EVENT, (p: any) => regs.push(p))
-    respond(b, { status: 'done', summary: 'looks good', verdict: 'approve', details: '### Review\nok' }, seen)
     const out = await b.call('odd_dispatch', { name: 'feat-a' })
     expect(out).toMatch(/outcome=done -> status=in_progress phase=verify/)
-    expect(seen[0]).toMatchObject({ agent: 'odd.dispatch.code-review', context: 'fresh', cwd: b.cwd, result: { kind: 'structured' } })
-    expect(regs[0].definition.tools).toEqual(['read', 'grep', 'find', 'ls'])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({ roleId: 'dispatch:code-review' })
+    expect(requests[0].prompt).toContain('Handoff packet')
     expect(await b.call('odd_task_read', { name: 'feat-a', view: 'full' })).toContain('### code-review (loop 1')
   })
-  it('without pi-subagents installed the error says what to do and the task is untouched', async () => {
-    const b = await boot()
-    await b.call('odd_task_create', { name: 'feat-a', type: 'feature', phase: 'code-review' })
-    await expect(b.call('odd_dispatch', { name: 'feat-a' })).rejects.toThrow(/pi-subagents is not installed/)
-    const t = await b.call('odd_task_read', { name: 'feat-a', view: 'full' })
-    expect(t).toContain('status: todo'); expect(t).toContain('step_retries: 0') // no failed attempt was recorded
+  it('a failed child records the failure instead of advancing', async () => {
+    const failing = () => ({ run: async () => ({ stopReason: 'failed: boom', outputText: '' }) })
+    const b2 = await boot({}, failing)
+    await b2.call('odd_task_create', { name: 'feat-b', type: 'feature', phase: 'code-review', goal: 'g' })
+    const out = await b2.call('odd_dispatch', { name: 'feat-b' })
+    expect(out).toMatch(/outcome=failed/)
+    const t = await b2.call('odd_task_read', { name: 'feat-b', view: 'full' })
+    expect(t).toContain('step_retries: 1')
   })
   it('a blocked task cannot be dispatched', async () => {
     const b = await boot()

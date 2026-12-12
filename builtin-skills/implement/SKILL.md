@@ -1,6 +1,6 @@
 ---
 name: implement
-description: Executes one unit of implementation work delegated by the orchestrator, with a clean context. Follows test-driven development inside the work order, runs the tests itself and reports files, test evidence and decisions. Never commits and never touches the task file. Runs as a delegated subagent.
+description: Executes one unit of implementation work, inline in the orchestrator's session. Follows test-driven development. Runs the tests itself and reports files, test evidence and decisions. Never commits and never touches the task file.
 ---
 
 # Implement

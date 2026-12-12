@@ -6,7 +6,7 @@
  *   guards     tool_call: no git history/index mutation in the shell, no direct writes to .odd/tasks,
  *              no writes in read-only phases, no generic `subagent` tool (all only in projects with .odd/)
  *   persona    before_agent_start: the orchestrator section of the system prompt (only in ODD projects)
- *   subagents  odd_dispatch / odd_delegate over the pi-subagents delegation API (install pi-subagents)
+ *   sessions   odd_dispatch / odd_delegate spawn a separate pi process per run (RPC, own heap, killable)
  *   memory     Engram through the native mem_* tools of gentle-engram (optional)
  */
 import { existsSync } from 'node:fs'
@@ -37,8 +37,8 @@ import {
   GIT_BLOCK_REASON, READONLY_PHASE_REASON, SUBAGENT_TOOL_REASON, TASK_FILE_REASON, gitMutation, isInstructionFile, isTaskFile,
 } from './guards'
 import { PERSONA_SECTION, personaText } from './persona'
-import { RoleAgents } from './role-agents'
-import { createPiSubagentsClient } from './subagent-client'
+import { createPiSessionClient } from './session-client'
+import type { SubagentClient } from '../../core/dispatch'
 
 declare const __dirname: string | undefined
 
@@ -49,6 +49,8 @@ export interface OddOptions {
   builtinDirs?: string[]
   /** Test hook: the home directory ODD refuses to use as a project. */
   home?: string
+  /** Test hook: inject the client used by odd_dispatch / odd_delegate instead of spawning pi. */
+  clientFactory?: (args: { cwd: string; defaultModel?: string }) => SubagentClient
 }
 
 const here = (() => { try { return dirname(fileURLToPath(import.meta.url)) } catch { return typeof __dirname === 'string' ? __dirname : process.cwd() } })()
@@ -68,8 +70,11 @@ export function createOddExtension(opts: OddOptions = {}) {
     pi.registerFlag('odd', { type: 'boolean', description: 'Act as the ODD orchestrator even in a project without .odd/', default: false })
 
     let activeTask: string | undefined
-    let agents: RoleAgents | undefined
-    const getAgents = () => (agents ??= new RoleAgents(pi))
+    const clientFor = (cwd: string, ctx: ExtensionToolContext): SubagentClient => {
+      const m = (ctx as { model?: { provider?: string; id?: string } }).model
+      const defaultModel = m?.provider && m?.id ? `${m.provider}/${m.id}` : undefined
+      return opts.clientFactory ? opts.clientFactory({ cwd, defaultModel }) : createPiSessionClient({ cwd, defaultModel })
+    }
 
     const projectOf = (ctx: { cwd: string }) => resolveProject(ctx.cwd, { override: opts.cwd, home: opts.home })
     const registry = async (cwd: string) => scanRegistry(cwd, await loadConfig(cwd, rootDir, true), { builtinDirs, home: opts.home })
@@ -101,7 +106,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         }
       } catch { /* no history to restore */ }
     })
-    pi.on('session_shutdown', async () => { agents?.disposeAll(); agents = undefined })
+    pi.on('session_shutdown', async () => { /* sessions are spawned per dispatch and exit on their own */ })
 
     // ------------------------------------------------------------------ persona
 
@@ -162,7 +167,7 @@ export function createOddExtension(opts: OddOptions = {}) {
             type: 'custom_message' as const,
             customType: 'odd-nudge',
             display: false,
-            content: `[odd] Task "${fm.id}" is in phase "${fm.phase}", which runs in a clean-context subagent. Call odd_dispatch with name "${fm.id}" now. Do not review or verify it yourself and do not stop here.`,
+            content: `[odd] Task "${fm.id}" is in phase "${fm.phase}", which runs in a clean-context session. Call odd_dispatch with name "${fm.id}" now. Do not review or verify it yourself and do not stop here.`,
           }],
           continue: true,
         }
@@ -274,7 +279,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         const cfg = await loadConfig(r.cwd, rootDir)
         const mode = phaseMode(cfg, t.frontmatter.phase, t.frontmatter.type)
         const skillName = skillFor(cfg, t.frontmatter.phase)
-        const hint = mode === 'subagent' ? 'call odd_dispatch to run it in a clean-context subagent' : `run it inline: call odd_skill_load with "${skillName}" and follow it`
+        const hint = mode === 'subagent' ? 'call odd_dispatch to run it in a clean-context session' : `run it inline: call odd_skill_load with "${skillName}" and follow it`
         let skillInfo = `skill=MISSING "${skillName}" (tell the human; do not change the task state; see /odd-skills check)`
         try { const e = resolveSkill(await registry(r.cwd), skillName); skillInfo = `skill=${e.key}@${e.source}` } catch (err) { if (!(err instanceof SkillError)) throw err }
         const blockers = await unresolvedBlockers(r.cwd, t, rootDir)
@@ -282,9 +287,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         const over = cfg.limits.delegate_over_files
         const roles = Object.keys(cfg.delegate)
         const budget = mode === 'inline' && roles.length && subagentsEnabled(cfg, t.frontmatter.type)
-          ? `\n[odd] context budget: keep your context for decisions. ` + (over === 0
-            ? 'Delegate every implementation step with odd_delegate (role implement) and every exploration over 3 files (role explore).'
-            : `Delegate with odd_delegate (roles: ${roles.join(', ')}) when a step touches more than ${over} files, or when understanding the code means reading more than 3.`)
+          ? `\n[odd] context budget: keep your context for decisions. Exploration that would read more than ${over} files goes through odd_delegate (role: ${roles.join(', ')}). Implementation runs inline.`
           : ''
         const brief = a.view !== 'full' ? briefTask(t) : undefined
         const footer = brief && (brief.omitted.length || brief.evidenceTrimmed)
@@ -293,33 +296,27 @@ export function createOddExtension(opts: OddOptions = {}) {
         return `[odd] phase=${t.frontmatter.phase} mode=${mode} ${skillInfo} -> ${hint}${blocked}${budget}\n\n${serializeTask(brief ? brief.task : t)}${footer}`
       })
 
-    tool('odd_dispatch', "Run the task's current phase in a clean-context subagent (mode=subagent phases)",
-      "Run the task's CURRENT phase in a clean-context subagent (only phases with mode=subagent). Records the result in the md and advances the workflow.",
+    tool('odd_dispatch', "Run the task's current phase in a clean-context session (mode=subagent phases)",
+      "Run the task's CURRENT phase in a clean-context session — a separate pi process with its own context (only phases with mode=subagent). Records the result in the md and advances the workflow.",
       { name: str() },
       async (a, r) => {
         await assertNotBlocked(r.cwd, a.name!)
-        // Fail BEFORE touching the task when pi-subagents is missing: that is a setup problem, not a failed attempt.
         const cfg = await loadConfig(r.cwd, rootDir)
         const fm = (await readTask(r.cwd, a.name!, rootDir)).frontmatter
         assertSubagentsEnabled(cfg, fm.type)
         assertDispatchable(cfg, fm.phase, fm.type)
-        const phase = fm.phase
-        const role = cfg.dispatch[phase]
-        if (role) getAgents().ensure(`dispatch:${phase}`, role)
-        const client = createPiSubagentsClient(pi, { cwd: r.cwd }, getAgents())
+        const client = clientFor(r.cwd, r.ctx)
         return formatReport(await dispatchPhase({ client, exec: defaultExec, builtinDirs }, r.cwd, a.name!, abortable(r.signal), rootDir))
       })
 
-    tool('odd_delegate', 'Hand ONE unit of work to a clean-context subagent (implement | explore)',
-      'Hand ONE unit of work to a clean-context subagent WITHOUT leaving your phase, so file reads, edits and test output stay out of your context. Use it when a step touches more than the threshold of files shown in odd_task_read, or when understanding the code means reading many files. Roles: "implement" edits files and runs commands (test first, never commits, never touches the task file); "explore" is read-only and answers a question with path:line references. The subagent sees none of this conversation: the order must be self-contained (what to do, which tests or criteria, known files, the test command, constraints). It does not advance the workflow: you read the report, show the human what changed and decide the next order.',
+    tool('odd_delegate', 'Hand ONE unit of exploration to a clean-context session (explore)',
+      'Hand ONE read-only exploration to a clean-context session without leaving your phase, so file reads stay out of your context. Use it when answering means reading many files. Role: "explore", read-only, answers a question with path:line references. The session sees none of this conversation: the order must be self-contained (the question, where to look, what shape the answer should take). It does not advance the workflow: you read the report and decide the next step. Implementation runs inline in your session; do not delegate it.',
       { name: str(), role: str(), order: str() },
       async (a, r) => {
         await assertNotBlocked(r.cwd, a.name!)
         const cfg = await loadConfig(r.cwd, rootDir)
         assertSubagentsEnabled(cfg, (await readTask(r.cwd, a.name!, rootDir)).frontmatter.type)
-        const role = cfg.delegate[a.role!]
-        if (role) getAgents().ensure(`delegate:${a.role}`, role)
-        const client = createPiSubagentsClient(pi, { cwd: r.cwd }, getAgents())
+        const client = clientFor(r.cwd, r.ctx)
         return formatDelegateReport(await delegateWork({ client, exec: defaultExec, builtinDirs }, r.cwd, a.name!, a.role!, a.order!, abortable(r.signal), rootDir))
       })
 

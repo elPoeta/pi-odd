@@ -41,9 +41,9 @@ describe('packet size', () => {
 })
 
 describe('config: role limits', () => {
-  it('no tool budget and no timeout by default: exploration of big projects is not limited', () => {
+  it('no tool budget by default, and a 15 minute wall-clock cap per default role', () => {
     for (const r of [...Object.values(DEFAULT_CONFIG.dispatch), ...Object.values(DEFAULT_CONFIG.delegate)]) {
-      expect(r.max_tool_calls).toBeUndefined(); expect(r.timeout_minutes).toBeUndefined()
+      expect(r.max_tool_calls).toBeUndefined(); expect(r.timeout_minutes).toBe(15)
     }
     const yaml = parseConfig(DEFAULT_CONFIG_YAML)
     for (const r of [...Object.values(yaml.dispatch), ...Object.values(yaml.delegate)]) expect(r.max_tool_calls).toBeUndefined()
@@ -64,7 +64,7 @@ describe('config', () => {
     const c = parseConfig(DEFAULT_CONFIG_YAML)
     expect(c.workflows).toEqual(DEFAULT_CONFIG.workflows)
     expect(Object.keys(c.dispatch)).toEqual(['code-review', 'verify'])
-    expect(Object.keys(c.delegate)).toEqual(['implement', 'explore'])
+    expect(Object.keys(c.delegate)).toEqual(['explore'])
     expect(c.guards.readonly_phases).toContain('grill')
   })
   it('rejects a dispatch entry that is not a phase', () => {
@@ -323,8 +323,9 @@ describe('dispatch / delegate (fake client)', () => {
     const r = await delegateWork({ client: fake({ stopReason: 'timed_out: x', outputText: '' }), exec, builtinDirs: [BUILTIN] }, cwd, 'f', 'explore', 'where is x?', new AbortController().signal)
     expect(r.status).toBe('failed'); expect(r.summary).toMatch(/Do not just retry.*delegate\.explore\.timeout_minutes/)
   })
-  it('delegate: implement without test evidence fails; explore does not advance anything', async () => {
+  it('delegate: implement (opt-in via config) without test evidence fails; explore does not advance anything', async () => {
     const cwd = await base()
+    writeFileSync(join(cwd, '.odd', 'config.yml'), 'delegate:\n  implement:\n    readonly: false\n    allow_shell: true\n    require_tests: true\n    skills: [tdd, testing]\n')
     const noTests = await delegateWork({ client: fake(report({})), exec, builtinDirs: [BUILTIN] }, cwd, 'f', 'implement', 'do x', new AbortController().signal)
     expect(noTests.status).toBe('failed'); expect(noTests.warnings[0]).toMatch(/without test evidence/)
     const ok = await delegateWork({ client: fake(report({ tests_command: 'npm test', tests_result: '3 passed' })), exec, builtinDirs: [BUILTIN] }, cwd, 'f', 'implement', 'do x', new AbortController().signal)
