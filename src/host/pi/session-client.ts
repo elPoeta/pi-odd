@@ -43,6 +43,24 @@ export interface PiSessionClientOptions {
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `…${s.slice(-n)}` : s)
+const oneLine = (s: string, n = 140) => s.replace(/\s+/g, ' ').trim().slice(0, n)
+
+/** Compact, single-line view of a tool call for logs and the live progress line. */
+function summarizeArgs(name: string, args?: Record<string, unknown>): string {
+  const a = args ?? {}
+  const str = (v: unknown, n = 120) => (typeof v === 'string' && v.trim() ? oneLine(v, n) : '')
+  switch (name) {
+    case 'bash': return `$ ${str(a.command)}`.trim()
+    case 'read':
+    case 'write': return str(a.path ?? a.file_path)
+    case 'edit': return str(a.path ?? a.file_path)
+    case 'grep': return [str(a.pattern, 80) && `"${str(a.pattern, 80)}"`, str(a.path, 60)].filter(Boolean).join(' in ')
+    case 'find': return [str(a.pattern, 80), str(a.path, 60)].filter(Boolean).join(' in ')
+    case 'ls': return str(a.path) || '.'
+    case 'submit_report': return `(${str(a.status, 20) || 'report'})`
+    default: { try { return oneLine(JSON.stringify(a), 140) } catch { return '' } }
+  }
+}
 const statsSuffix = (s: { model?: string; turns: number; tools: number; ms: number }) => {
   const parts: string[] = []
   if (s.model) parts.push(`model ${s.model}`)
@@ -107,6 +125,7 @@ export function createPiSessionClient(opts: { cwd: string } & PiSessionClientOpt
       let killReason: 'timeout' | 'budget' | 'abort' | undefined
       let nudged = false
       let turns = 0, tools = 0, toolBudgetWarned = false
+      const pendingTools = new Map<string, { name: string; args: Record<string, unknown> | undefined; n: number }>()
       let lastText = ''
       let spawnError: string | undefined
       let promptRejected: string | undefined
@@ -202,8 +221,11 @@ export function createPiSessionClient(opts: { cwd: string } & PiSessionClientOpt
           case 'tool_execution_start': {
             tools += 1
             const toolName = typeof ev.toolName === 'string' ? ev.toolName : 'tool'
-            debugLog(cwd, `tool ${req.label}: #${tools} ${toolName}`)
-            opts.onProgress?.(`${toolName} (#${tools})`)
+            const args = (ev.args && typeof ev.args === 'object' ? ev.args : undefined) as Record<string, unknown> | undefined
+            pendingTools.set(String(ev.toolCallId ?? tools), { name: toolName, args, n: tools })
+            const summary = summarizeArgs(toolName, args)
+            debugLog(cwd, `tool ${req.label}: #${tools} ${toolName} ${summary}`)
+            opts.onProgress?.(`#${tools} ${toolName} ${summary}`.trim())
             const limit = role.readonly ? role.max_tool_calls : undefined
             if (limit) {
               if (tools === limit + 1 && !toolBudgetWarned) {
@@ -213,6 +235,17 @@ export function createPiSessionClient(opts: { cwd: string } & PiSessionClientOpt
                 killTree('budget')
               }
             }
+            break
+          }
+          case 'tool_execution_end': {
+            const id = String(ev.toolCallId ?? '')
+            const p = pendingTools.get(id)
+            const ok = ev.isError !== true
+            const secs = typeof ev.durationMs === 'number' ? `${(ev.durationMs / 1000).toFixed(1)}s` : ''
+            const name = p?.name ?? (typeof ev.toolName === 'string' ? ev.toolName : 'tool')
+            debugLog(cwd, `tool ${req.label}: ${p ? `#${p.n} ` : ''}${name} => ${ok ? 'ok' : 'FAIL'}${secs ? ` in ${secs}` : ''}`)
+            opts.onProgress?.(`${name} => ${ok ? 'ok' : 'FAIL'}${secs ? ` (${secs})` : ''}`)
+            if (p) pendingTools.delete(id)
             break
           }
           case 'message_end': {

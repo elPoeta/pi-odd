@@ -181,8 +181,10 @@ tail -f .odd/debug.log               # in a second terminal, from the project fo
 ODD_DEBUG=1 ODD_DEBUG_FILE=/tmp/odd.log pi   # or choose the file
 ```
 
-It records each spawn (full argv), `agent_settled` with turns and tool calls, retries and timeouts and the final outcome.
-Nothing is written when `ODD_DEBUG` is unset. Add `.odd/debug.log` and `.odd/sessions/` to your `.gitignore`.
+It records each spawn (full argv), one line per tool call with its arguments (`tool <task>: #3 bash $ npm test -- --run`),
+the outcome of each call (`#3 bash => ok in 12.4s`, or `FAIL`), `agent_settled` with turns and tool calls, retries and
+timeouts, and the final outcome. The tool also streams the same one-liners live while the child runs (`[odd] #3 bash $ npm
+test -- --run`). Nothing is written when `ODD_DEBUG` is unset. Add `.odd/debug.log` and `.odd/sessions/` to your `.gitignore`.
 
 Smoke test with a real model, in a scratch git repo:
 

@@ -38,7 +38,8 @@ function run() {
   }
   if (mode === 'badreport') { fs.writeFileSync(process.env.ODD_REPORT_FILE, 'definitely not json'); out({ type: 'agent_settled', aborted: false }); return hold() }
   if (mode === 'double') { fs.writeFileSync(process.env.ODD_REPORT_FILE, JSON.stringify(JSON.stringify({ status: 'done', summary: 'nested' }))); out({ type: 'agent_settled', aborted: false }); return hold() }
-  out({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: {} })
+  out({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'src/thing.ts' } })
+  out({ type: 'tool_execution_end', toolCallId: 't1', toolName: 'read', result: {}, isError: false, durationMs: 1234 })
   out({ type: 'turn_end', message: {}, toolResults: [] })
   const rep = process.env.FAKE_REPORT ? JSON.parse(process.env.FAKE_REPORT) : { status: 'done', summary: 'ok', verdict: 'approve' }
   fs.writeFileSync(process.env.ODD_REPORT_FILE, JSON.stringify(rep))
@@ -80,7 +81,7 @@ describe('createPiSessionClient', () => {
     const r = await run(createPiSessionClient({ cwd: dir, piBin: fakePi, onProgress: (l) => progress.push(l) }))
     expect(r.stopReason).toBe('completed')
     expect(r.structured).toMatchObject({ status: 'done', summary: 'all good', findings: ['nit'] })
-    expect(progress).toContain('read (#1)')
+    expect(progress).toContain('#1 read src/thing.ts')
   })
 
   it('spawns a lean child: rpc mode, no extensions but submit_report, role tools, session persisted', async () => {
@@ -169,6 +170,22 @@ describe('createPiSessionClient', () => {
     expect(r.stopReason).toBe('completed')
     expect(r.structured).toMatchObject({ status: 'done', summary: 'submitted after nudge' })
     expect(readFileSync(process.env.PROMPTS_LOG!, 'utf8').trim().split('\n')).toHaveLength(2)
+  }, 10_000)
+
+  it('logs each tool call with its args and outcome, and streams them via onProgress', async () => {
+    process.env.ODD_DEBUG = '1'
+    try {
+      const progress: string[] = []
+      const r = await run(createPiSessionClient({ cwd: dir, piBin: fakePi, onProgress: (l) => progress.push(l) }))
+      expect(r.stopReason).toBe('completed')
+      const log = readFileSync(join(dir, '.odd', 'debug.log'), 'utf8')
+      expect(log).toMatch(/tool .* #1 read src\/thing\.ts/)
+      expect(log).toMatch(/tool .* #1 read => ok in 1\.2s/)
+      expect(progress.some((l) => l.includes('#1 read') && l.includes('src/thing.ts'))).toBe(true)
+      expect(progress.some((l) => l.includes('read => ok'))).toBe(true)
+    } finally {
+      delete process.env.ODD_DEBUG
+    }
   }, 10_000)
 
   it('a child that never reports fails (after a single nudge per attempt)', async () => {
