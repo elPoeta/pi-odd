@@ -1,5 +1,5 @@
 import { phaseDispatch, skillFor, subagentsEnabled, type OddConfig, type RoleConfig } from './config'
-import { REPORT_SCHEMA, parseReport, toAdvanceInput, type SubagentReport } from './contract'
+import { parseReport, toAdvanceInput, type SubagentReport } from './contract'
 import type { ExecFn } from './exec'
 import { buildPacket } from './packet'
 import { loadResolvedSkill } from './registry'
@@ -10,7 +10,6 @@ import { advance, type AdvanceInput } from './workflow'
 export interface RunRequest {
   label: string
   prompt: string
-  outputSchema: typeof REPORT_SCHEMA
   role: RoleConfig
   /** Which role this is: "dispatch:<phase>" or "delegate:<role>". The host adapter maps it to an agent. */
   roleId: string
@@ -18,7 +17,7 @@ export interface RunRequest {
 }
 export interface RunResult { stopReason: string; structured?: unknown; outputText: string }
 
-/** Transport-neutral subagent client. The Pi adapter implements it over pi-subagents' delegation API. */
+/** Transport-neutral child-session client. The Pi adapter spawns one pi process per run. */
 export interface SubagentClient { run(req: RunRequest): Promise<RunResult> }
 
 export interface DispatchDeps {
@@ -108,7 +107,7 @@ export async function dispatchPhase(
 
   // ---- run the child; every failure mode becomes a recorded outcome
   const { report, failure, timedOut } = await runChild(deps.client, {
-    label: `${name}:${phase}`, prompt, outputSchema: REPORT_SCHEMA, role, roleId: `dispatch:${phase}`, signal,
+    label: `${name}:${phase}`, prompt, role, roleId: `dispatch:${phase}`, signal,
   })
 
   // ---- independent verification (never trust "tests pass")
@@ -239,7 +238,7 @@ export async function delegateWork(
   const pathsBefore = before.code === 0 ? parsePorcelain(before.output) : undefined
 
   const { report, failure, timedOut } = await runChild(deps.client, {
-    label: `${name}:${roleName}`, prompt, outputSchema: REPORT_SCHEMA, role, roleId: `delegate:${roleName}`, signal,
+    label: `${name}:${roleName}`, prompt, role, roleId: `delegate:${roleName}`, signal,
   })
 
   const warnings: string[] = []

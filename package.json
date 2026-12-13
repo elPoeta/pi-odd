@@ -1,7 +1,7 @@
 {
   "name": "pi-odd",
   "version": "0.1.0",
-  "description": "ODD (Organic Driven Development) orchestrator for the Pi coding agent: markdown task files as source of truth, clean-context subagents, guarded commits, optional Engram memory.",
+  "description": "ODD (Organic Driven Development) orchestrator for the Pi coding agent: markdown task files as source of truth, clean-context sessions for exploration and review, guarded commits, optional Engram memory.",
   "type": "module",
   "keywords": [
     "pi-package",

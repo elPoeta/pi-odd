@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Verifies with a clean context that finished work behaves as the acceptance criteria say, by running the software and collecting evidence. Judges behavior, not the diff, and never edits code. Runs as a dispatched subagent that may run commands.
+description: Verifies with a clean context that finished work behaves as the acceptance criteria say, by running the software and collecting evidence. Judges behavior, not the diff, and never edits code. Runs as a dispatched clean-context session that may run commands.
 ---
 
 # Verify

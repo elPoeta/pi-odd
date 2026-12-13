@@ -30,7 +30,7 @@ When unsure, ask the human which one it is. Quick questions and tiny edits do no
 ## 2. Run one phase
 
 0. `odd_task_read` starts with `[odd] phase=<phase> mode=<inline|subagent> skill=<name>@<source>`.
-   - `mode=subagent` (code-review, verify): call `odd_dispatch` with the task name. Do NOT run the phase yourself: the point is a clean context. It builds a minimal handoff packet, runs the phase in a subagent, records the report in the task file and advances the workflow. If the status is `needs_input`, ask the human the question, then `odd_task_answer`, then `odd_dispatch` again (the answer reaches the next run). If `blocked`, stop and report. If a review or verification sends the task back, you will be in the implementation phase again: its findings are in Evidence and in the Reviews or Verification section.
+   - `mode=subagent` (code-review, verify): call `odd_dispatch` with the task name. Do NOT run the phase yourself: the point is a clean context. It builds a minimal handoff packet, runs the phase in a separate clean-context session, records the report in the task file and advances the workflow. If the status is `needs_input`, ask the human the question, then `odd_task_answer`, then `odd_dispatch` again (the answer reaches the next run). If `blocked`, stop and report. If a review or verification sends the task back, you will be in the implementation phase again: its findings are in Evidence and in the Reviews or Verification section.
    - `mode=inline`: continue with step 1.
    - If the header says `skill=MISSING`, do not improvise and do NOT call `odd_task_advance`: a gap in the tooling is not a result of the phase and must not change the task state. Tell the human which skill is missing and where it can live (`.odd/skills/<name>/SKILL.md`, `~/.pi/agent/skills/`, `~/.agents/skills/`, or map one of their own skills with `phase_skills` in `.odd/config.yml`), then stop.
 1. Load the phase instructions with `odd_skill_load` (the exact name from the header) and follow them. Use `odd_skill_load`, not the native skill tool: it applies ODD precedence (project skills override global ones) and can see `.odd/skills`.
@@ -50,7 +50,7 @@ When unsure, ask the human which one it is. Quick questions and tiny edits do no
 
 Your context window carries the whole conversation, so spend it on decisions, not on reading code.
 
-- `odd_delegate` hands ONE unit of work to a clean-context subagent without leaving the phase: role `explore` for a question that would take reading more than 3 files, role `implement` for a step that touches more files than the threshold in the `odd_task_read` header. The `tdd` skill has the rules. Do not confuse it with `odd_dispatch`, which runs a whole phase (code-review, verify) and advances the workflow.
+- `odd_delegate` hands ONE unit of read-only exploration to a clean-context session without leaving the phase: role `explore`, for a question that would take reading more than 3 files. The `tdd` skill has the rules. Do not confuse it with `odd_dispatch`, which runs a whole phase (code-review, verify) and advances the workflow. Implementation happens inline, never in a delegated session.
 - A delegated result is not a verified result: read the warnings, check `git status`, and show the human what changed before the next order.
 - `odd_task_read` returns a brief view by default. Pass `view: "full"` only when you need the Log, Handoffs, Reviews, Verification or Delivery.
 - When a phase ends, `odd_task_advance` reminds the human that they can `/compact` or open a new session and `/odd-resume <name>`: all state lives in the task file.
@@ -59,7 +59,7 @@ Your context window carries the whole conversation, so spend it on decisions, no
 
 - If the status is `blocked`, stop and tell the human why. Do not work around the circuit breaker.
 - Never push. Commit only through the `commit` skill (the `odd_commit` tool), in the ship phase, after the human approved the exact messages and files.
-- A subagent (dispatched or delegated) never writes the task file and cannot see it; only you record results.
+- A child session (dispatched or delegated) never writes the task file and cannot see it; only you record results.
 - Do not edit the task file by hand; use the `odd_task_*` tools (they lock, validate and keep the structure intact).
 
 ## Memory (only when Engram is enabled)
@@ -69,4 +69,4 @@ Engram is derived memory. The task file is the source of truth: if they disagree
 - Right after `odd_task_create` (the tool says when Engram is enabled): call `odd_memory_recall`, run the calls it lists, and use only what clearly applies. If a memory changes what you do, write it as a Decision in the task file and cite the observation id.
 - While working, record durable knowledge in the task file, not in Engram: `Decisions` (choices and why), `Lessons` (what you would tell the next person) and, for hotfixes, `Root cause`.
 - When the task is `done` or `blocked`: call `odd_memory_capture` and run the `mem_save` calls exactly as given. Do not add logs, test output, transcripts or secrets.
-- Subagents never see or write memory unless the project explicitly allows read access for a role.
+- Child sessions never see or write memory; the task file is the only channel.

@@ -1,6 +1,6 @@
 ---
 name: explore
-description: Answers one question about the codebase with a clean context, reading and searching as much as needed and returning a compact answer with path and line references. Read-only. Use it instead of reading many files in the orchestrator's own context. Runs as a delegated subagent.
+description: Answers one question about the codebase with a clean context, reading and searching as much as needed and returning a compact answer with path and line references. Read-only. Use it instead of reading many files in the orchestrator's own context. Runs as a delegated clean-context session.
 ---
 
 # Explore

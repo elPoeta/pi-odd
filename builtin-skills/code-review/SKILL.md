@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: Reviews the changes of one story with a clean context, checking them against the story's acceptance criteria and out-of-scope list. Read-only. Returns findings and an approve or changes_requested verdict. Runs as a dispatched subagent.
+description: Reviews the changes of one story with a clean context, checking them against the story's acceptance criteria and out-of-scope list. Read-only. Returns findings and an approve or changes_requested verdict. Runs as a dispatched clean-context session.
 ---
 
 # Code review

@@ -21,22 +21,24 @@ export interface RoleConfig {
   require_tests: boolean
   persona?: string
   /**
-   * Engram access for the child. Only 'none' is supported with pi-subagents: foreground
-   * children load no extensions, so mem_* tools do not exist for them ('read' fails closed).
+   * Engram access for the child. Only 'none' is supported: the child session loads no ODD
+   * extensions, so mem_* tools do not exist for it ('read' fails closed).
    */
   memory: 'none' | 'read'
-  /** Orchestrator runs this itself after the subagent reports done; failure => failed. */
+  /** Orchestrator runs this itself after the child reports done; failure => failed. */
   verify_command?: string
-  /** Model for the child ("provider/id"); default: whatever pi-subagents resolves. A fast, non-thinking model suits reviews. */
+  /** Model for the child ("provider/id"). Default: the orchestrator's current model, else pi's default. A fast, non-thinking model suits reviews. */
   model?: string
   /** Thinking level of the child: off | minimal | low | medium | high | xhigh | max. */
   thinking?: string
   /** Let the child inherit AGENTS.md / CLAUDE.md and Pi's skills catalog in its system prompt. Default false: a lean prompt is faster. */
   inherit_context?: boolean
-  /** Wall-clock limit for one run of the child, in minutes. Default: not set (pi-subagents' own 30). */
+  /** Wall-clock limit for one run of the child, in minutes. Default: 30. A timeout asks YOU what to do. */
   timeout_minutes?: number
-  /** OFF by default. Read-only roles only: after this many tool calls the child is told to finalize, and at twice that its read tools are blocked. Limits exploration of big projects. */
+  /** OFF by default. Read-only roles only: after this many tool calls the child is steered to finalize, and at twice that it is killed. Limits exploration of big projects. */
   max_tool_calls?: number
+  /** Heap ceiling for the child process in MB (NODE_OPTIONS=--max-old-space-size). Unset = Node default. The child has its own heap; this caps it so a runaway cannot eat the machine. */
+  memory_mb?: number
 }
 
 /** Engram integration. Opt-in: the task md stays the source of truth, Engram is derived memory. */
@@ -71,7 +73,7 @@ export interface GuardsConfig {
   protect_task_files: boolean
   /** While the active task is in one of these phases, write/edit are blocked (AGENTS.md / CLAUDE.md excepted). */
   readonly_phases: string[]
-  /** Block the generic `subagent` tool of pi-subagents: subagents go through odd_dispatch / odd_delegate. */
+  /** Block a generic `subagent` tool if some package provides one: delegation goes through odd_dispatch / odd_delegate. */
   block_subagent_tool: boolean
   /** When the agent tries to stop while the active task sits in a subagent phase (code-review, verify), make it call odd_dispatch. */
   nudge_dispatch: boolean
@@ -91,6 +93,8 @@ export interface OddConfig {
   version: number
   /** manual = ask the human between phases; auto = only for low-risk phases. */
   mode: 'manual' | 'auto'
+  /** Write .odd/debug.log (same effect as ODD_DEBUG=1; the env var wins when set). */
+  debug: boolean
   limits: { max_review_loops: number; max_step_retries: number; delegate_over_files: number; max_diff_chars: number }
   /** Ordered phases per task type. Each phase maps to a skill name. */
   workflows: Record<TaskType, string[]>
@@ -136,6 +140,7 @@ export const DEFAULT_SKILLS_PATHS = [
 export const DEFAULT_CONFIG: OddConfig = {
   version: 1,
   mode: 'manual',
+  debug: false,
   limits: { max_review_loops: 3, max_step_retries: 2, delegate_over_files: 3, max_diff_chars: 40000 },
   workflows: {
     plan: ['grill', 'to-tickets'],
@@ -146,12 +151,11 @@ export const DEFAULT_CONFIG: OddConfig = {
   review_loopback: { plan: 'grill', feature: 'pair', hotfix: 'fix', refactor: 'refactor' },
   skills_paths: [...DEFAULT_SKILLS_PATHS],
   dispatch: {
-    'code-review': { ...ROLE_DEFAULTS, include_diff: true, skills: ['testing'] },
-    verify: { ...ROLE_DEFAULTS, allow_shell: true },
+    'code-review': { ...ROLE_DEFAULTS, include_diff: true, skills: ['testing'], timeout_minutes: 15 },
+    verify: { ...ROLE_DEFAULTS, allow_shell: true, timeout_minutes: 15 },
   },
   delegate: {
-    implement: { ...ROLE_DEFAULTS, readonly: false, allow_shell: true, skills: ['tdd', 'testing'], require_tests: true },
-    explore: { ...ROLE_DEFAULTS, readonly: true, allow_shell: false },
+    explore: { ...ROLE_DEFAULTS, readonly: true, allow_shell: false, timeout_minutes: 15 },
   },
   subagents: { enabled: true, by_type: {}, phases: {} },
   phase_skills: {},
@@ -169,10 +173,11 @@ export const DEFAULT_CONFIG: OddConfig = {
 export const DEFAULT_CONFIG_YAML = `# ODD configuration. Markdown task files are the source of truth.
 version: 1
 mode: manual            # manual | auto
+debug: false            # write .odd/debug.log (same as ODD_DEBUG=1; the env var wins when set)
 limits:
   max_review_loops: 3   # pair <-> code-review iterations before the task is blocked
   max_step_retries: 2   # failed retries per phase before the task is blocked
-  delegate_over_files: 3 # a step touching more files than this goes to a subagent (0 = always delegate)
+  delegate_over_files: 3 # explorations touching more files than this go to a clean-context session (0 = always delegate)
   max_diff_chars: 40000  # the diff in a handoff packet is clipped here (~10k tokens); it is resent on EVERY turn of the child, so keep it small. The child can read the files itself
 workflows:
   plan: [grill, to-tickets]   # an idea becomes tickets; each ticket is a feature task
@@ -193,7 +198,7 @@ skills_paths:           # precedence: first match wins (ODD project > project > 
 # phase_skills:         # use your own skills under other names: phase -> skill name
 #   grill: grill-me
 diff_command: git diff HEAD   # change set embedded in the reviewer's handoff packet
-subagents:              # whether phases may run in clean-context subagents at all
+subagents:              # whether dispatch/delegate may spawn clean-context sessions at all
   enabled: true         # false = every phase runs inline, whatever dispatch/delegate say
   by_type: {}           # per task type: plan | feature | hotfix | refactor, e.g. {plan: false}
   phases: {}            # per type, per phase override of dispatch, e.g. {hotfix: {code-review: false}}
@@ -203,13 +208,14 @@ dispatch:               # phases run in a clean-context subagent; others run inl
     include_diff: true
     skills: [testing]   # extra skills embedded in the packet (the child cannot load skills itself)
     # tool_deny: []     # extra tools to hide
-    # memory: none      # only "none" works with pi-subagents (children load no extensions)
+    # memory: none      # only "none" works: the child session loads no ODD extensions (no mem_* tools)
     # verify_command: "" # orchestrator-run check after the child reports done
-    # timeout_minutes: 30 # wall-clock limit of one run (default: pi-subagents' own 30); a timeout asks YOU what to do
-    # max_tool_calls: 60  # OFF by default. Read-only roles: after this many tool calls the child is told to wrap up and,
-    #                     # at twice that, its read tools are blocked. It limits exploration of big projects: opt in only if needed
-    # model: "provider/id" # a fast, non-thinking model suits reviews
+    # timeout_minutes: 15 # wall-clock limit of one run (default: 30); on timeout YOU are asked what to do
+    # max_tool_calls: 60  # OFF by default. Read-only roles: after this many tool calls the child is steered to wrap up and,
+    #                     # at twice that, the child is killed. It limits exploration of big projects: opt in only if needed
+    # model: "provider/id" # default: the orchestrator's model. A fast, non-thinking model suits reviews
     # thinking: low     # off | minimal | low | medium | high | xhigh | max
+    # memory_mb: 1024   # heap ceiling of the child process (NODE_OPTIONS). Unset = Node default
   verify:
     readonly: true      # no write/edit tools...
     allow_shell: true   # ...but it may run commands to observe behavior (curl, the app, the CLI)
@@ -225,19 +231,14 @@ guards:                 # enforced by the extension while the project has .odd/
   block_git: true       # no git commit/push/merge/rebase/reset/stash/tag/add in the shell: use odd_commit
   protect_task_files: true # write/edit cannot touch .odd/tasks/ (only odd_task_* tools do)
   readonly_phases: [grill, story, to-tickets] # no write/edit while the active task is in these phases
-  block_subagent_tool: true # the generic pi-subagents tool is blocked: use odd_dispatch / odd_delegate
+  block_subagent_tool: true # the generic subagent tool (if some package provides one) is blocked: use odd_dispatch / odd_delegate
   nudge_dispatch: true  # the agent cannot stop while the active task waits for odd_dispatch (bounded by the retry/loop limits)
-delegate:               # units of work handed to a clean-context subagent without leaving the phase
-  implement:
-    readonly: false     # may edit files and run commands; never commits, never touches the task file
-    allow_shell: true
-    require_tests: true # a "done" without test command and result is treated as failed
-    skills: [tdd, testing]
-    # verify_command: "" # orchestrator-run check after the child reports done (e.g. your test command)
+delegate:               # units of work handed to a clean-context session without leaving the phase
   explore:
     readonly: true      # reads and searches only; returns a compact answer with file:line references
-    # timeout_minutes: 30
+    timeout_minutes: 15   # hard cap; on timeout YOU are asked what to do
     # max_tool_calls: 60 # OFF by default; see dispatch.code-review
+    # model: "provider/id"
 memory:                 # Engram integration (opt-in, needs the gentle-engram Pi package). The task md stays the source of truth.
   enabled: false
   scope: project        # project | personal
@@ -298,6 +299,7 @@ export function parseConfig(yamlText: string): OddConfig {
 }
 
 export function validateConfig(cfg: OddConfig): void {
+  if (typeof cfg.debug !== 'boolean') throw new Error('debug must be true or false')
   const allPhases = new Set<string>()
   for (const [type, phases] of Object.entries(cfg.workflows)) {
     if (!Array.isArray(phases) || phases.length === 0) throw new Error(`Workflow "${type}" must list at least one phase`)
@@ -321,6 +323,7 @@ export function validateConfig(cfg: OddConfig): void {
     if (role.thinking !== undefined && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(role.thinking)) throw new Error(`${where}.thinking must be one of off, minimal, low, medium, high, xhigh, max`)
     if (role.timeout_minutes !== undefined && !(typeof role.timeout_minutes === 'number' && role.timeout_minutes > 0 && role.timeout_minutes <= 1440)) throw new Error(`${where}.timeout_minutes must be a number between 0 and 1440`)
     if (role.max_tool_calls !== undefined && !(Number.isInteger(role.max_tool_calls) && role.max_tool_calls >= 2)) throw new Error(`${where}.max_tool_calls must be an integer of at least 2`)
+    if (role.memory_mb !== undefined && !(Number.isInteger(role.memory_mb) && role.memory_mb >= 64)) throw new Error(`${where}.memory_mb must be an integer of at least 64`)
     if (!Array.isArray(role.skills) || role.skills.some((n) => typeof n !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(n))) {
       throw new Error(`${where}.skills must be a list of skill names`)
     }
