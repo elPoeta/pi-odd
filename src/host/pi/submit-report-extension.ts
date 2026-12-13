@@ -43,18 +43,26 @@ export default function submitReportExtension(pi: {
       'Submit the final structured report for this run. Call it EXACTLY ONCE, as your LAST action, alone in its turn, after all other work is done.',
     parameters: PARAMS,
     async execute(_id, params) {
-      const status = String(params?.status ?? '')
+      // Fault tolerance: some models wrap everything in a single `value` key (a habit learned from
+      // structured-output tools) or double-encode it. Unwrap once, then validate.
+      let flat = params as Record<string, unknown>
+      if (flat && typeof flat === 'object' && flat.status === undefined && 'value' in flat) {
+        let v = flat.value as unknown
+        if (typeof v === 'string') { try { v = JSON.parse(v) } catch { /* leave as-is */ } }
+        if (v && typeof v === 'object' && !Array.isArray(v)) flat = v as Record<string, unknown>
+      }
+      const status = String(flat?.status ?? '')
       if (!(STATUSES as readonly string[]).includes(status)) {
         throw new Error(`submit_report: status must be one of ${STATUSES.join('|')}, got ${JSON.stringify(params?.status)}`)
       }
-      if (typeof params.summary !== 'string' || !params.summary.trim()) {
+      if (typeof flat.summary !== 'string' || !flat.summary.trim()) {
         throw new Error('submit_report: summary is required and must be a non-empty string')
       }
       const file = process.env.ODD_REPORT_FILE
       if (!file) {
         return { content: [{ type: 'text', text: 'ODD_REPORT_FILE is not set; cannot deliver the report. Say so in your final message.' }], isError: true, details: {} }
       }
-      writeFileSync(file, JSON.stringify(params), 'utf8')
+      writeFileSync(file, JSON.stringify(flat), 'utf8')
       return { content: [{ type: 'text', text: 'Report received.' }], details: {}, terminate: true }
     },
   })

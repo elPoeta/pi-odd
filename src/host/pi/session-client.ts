@@ -38,6 +38,8 @@ export interface PiSessionClientOptions {
   sessionDir?: string
   /** Extra attempts for read-only roles whose child ended `failed` (never your timed_out runs). Default 1. */
   retryReadonly?: number
+  /** Live progress for the UI: one short line per tool call / lifecycle event (e.g. "read (#3)"). */
+  onProgress?: (line: string) => void
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `…${s.slice(-n)}` : s)
@@ -103,6 +105,7 @@ export function createPiSessionClient(opts: { cwd: string } & PiSessionClientOpt
       let killTimer: NodeJS.Timeout | undefined
       let settleTimer: NodeJS.Timeout | undefined
       let killReason: 'timeout' | 'budget' | 'abort' | undefined
+      let nudged = false
       let turns = 0, tools = 0, toolBudgetWarned = false
       let lastText = ''
       let spawnError: string | undefined
@@ -159,6 +162,17 @@ export function createPiSessionClient(opts: { cwd: string } & PiSessionClientOpt
 
       const onSettled = () => {
         // The report file is written synchronously by the submit_report tool before the agent settles.
+        const hasReport = existsSync(reportFile) && safeRead(reportFile) !== undefined
+        if (!hasReport && !killReason && !promptRejected && !nudged) {
+          // Second chance: ask once, in the same session, instead of failing a run that did the work.
+          nudged = true
+          debugLog(cwd, `no report from ${req.label}; nudging`)
+          opts.onProgress?.('child ended without a report — asking it to submit')
+          clearTimeout(killTimer)
+          killTimer = setTimeout(() => killTree('timeout'), 3 * 60_000)
+          send({ type: 'prompt', message: 'You ended your turn without calling submit_report. Call submit_report NOW, as your only action in this turn, with FLAT arguments (status, summary, and optionally verdict, findings, decisions, files_touched, tests_command, tests_result, details). Do not write anything else.' })
+          return
+        }
         try { child.stdin?.end() } catch { /* ignore */ }
         finish(null) // report is on disk by now; the process is no longer needed
         settleTimer = setTimeout(() => {
@@ -187,6 +201,9 @@ export function createPiSessionClient(opts: { cwd: string } & PiSessionClientOpt
             break
           case 'tool_execution_start': {
             tools += 1
+            const toolName = typeof ev.toolName === 'string' ? ev.toolName : 'tool'
+            debugLog(cwd, `tool ${req.label}: #${tools} ${toolName}`)
+            opts.onProgress?.(`${toolName} (#${tools})`)
             const limit = role.readonly ? role.max_tool_calls : undefined
             if (limit) {
               if (tools === limit + 1 && !toolBudgetWarned) {

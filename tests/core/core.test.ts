@@ -199,11 +199,13 @@ describe('store + workflow', () => {
 const readTaskSync = (cwd: string, name: string) => parseTask(readFileSync(join(cwd, '.odd', 'tasks', `${name}.md`), 'utf8'))
 
 describe('structured output contract', () => {
-  it('tells the model, at three levels, that the report is an object and not a JSON string', () => {
+  it('tells the model, at three levels, that the report is flat args to submit_report', () => {
     expect(REPORT_SCHEMA.type).toBe('object')
     expect(REPORT_SCHEMA.description).toMatch(/JSON OBJECT.*Never a string/)
     const p = buildPacket({ task: { frontmatter: { id: 'x', type: 'feature', title: 'X', status: 'in_progress', phase: 'verify', review_loops: 0, step_retries: 0, blocked_by: [], done_phases: [], skipped_phases: [], created: '', updated: '' }, body: '# X\n\n## Goal\ng\n' } as any, phase: 'verify', skillName: 's', skillText: 'T', role: DEFAULT_CONFIG.dispatch.verify! })
-    expect(p).toMatch(/must be a JSON object itself: not a string containing JSON/)
+    expect(p).toMatch(/submit_report/)
+    expect(p).toMatch(/FLAT JSON fields/i)
+    expect(p).toMatch(/never as your answer in prose/i)
   })
   it('the schema still accepts exactly what parseReport accepts', () => {
     expect(Object.keys(REPORT_SCHEMA.properties)).toEqual(['status', 'summary', 'question', 'verdict', 'findings', 'decisions', 'files_touched', 'tests_command', 'tests_result', 'details'])

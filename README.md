@@ -123,8 +123,11 @@ with `ODD_DEBUG=1`. What pi-odd does about it:
 
 `odd_dispatch` / `odd_delegate` spawn `pi --mode rpc --approve --no-extensions -e <submit-report ext>` with a lean system
 prompt (the handoff packet is the only context), an allowlist of tools, and no extensions or skills of its own. It talks
-JSONL/RPC on stdin/stdout. It reports exclusively through the `submit_report` tool, which writes the report to a file the
-parent validates with the same schema as before; a human-readable copy of every session is kept under `.odd/sessions/`.
+JSONL/RPC on stdin/stdout. It reports exclusively through the `submit_report` tool (always in its tool allowlist), which
+writes the report to a file the parent validates with the same schema as before; a human-readable copy of every session is
+kept under `.odd/sessions/`. While it runs, the tool streams one progress line per tool call (`[odd] read (#3)`) so you can
+see what the child is doing. If the child settles without calling `submit_report`, ODD asks it once, in the same session,
+before failing the run.
 
 ### Timeouts, tool budgets, memory and models
 
@@ -160,11 +163,13 @@ So ODD keeps that context small:
 ### The child never calls `submit_report` (or calls it badly)
 
 `submit_report` validates the obvious things (status enum, non-empty summary) and rejects with a tool error the model can
-fix — including the classic double-encoded report (JSON string inside JSON), which the parent also tolerates when reading
-the file. If the child never produces a valid report — crash, kill, or a model that rambles — the run ends
-`failed: child ended without a valid report` with the exit code, stderr tail and last message in `stopReason`. Read it with
-`ODD_DEBUG=1` and the child's session under `.odd/sessions/`. If a model keeps doing this, give that role a more reliable
-tool-calling model (`model:` in the role config).
+fix — and it unwraps a leading `{"value": ...}` wrapper or a double-encoded JSON string, a known habit of models exposed to
+`structured_output`-style tools. Note the failure mode from before v0.2: the role allowlist must include `submit_report`
+(now always the case), or the child literally cannot see the tool and will hand you prose instead of a report. If the child
+settles without reporting, ODD sends it one "call submit_report now" message in the same session before failing the run.
+If it still fails — crash, kill, or a model that rambles — the run ends `failed: child ended without a valid report` with the
+exit code, stderr tail and last message in `stopReason`. Read it with `ODD_DEBUG=1` and the child's session under
+`.odd/sessions/`. If a model keeps doing this, give that role a more reliable tool-calling model (`model:` in the role config).
 
 ### Debug log
 

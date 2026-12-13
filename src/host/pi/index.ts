@@ -60,7 +60,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }], details: {} })
 
 type Args = Record<string, string | undefined>
-interface Run { ctx: ExtensionToolContext; signal: AbortSignal | undefined; cwd: string }
+interface Run { ctx: ExtensionToolContext; signal: AbortSignal | undefined; cwd: string; onUpdate?: (u: any) => void }
 
 export function createOddExtension(opts: OddOptions = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_ROOT
@@ -70,10 +70,12 @@ export function createOddExtension(opts: OddOptions = {}) {
     pi.registerFlag('odd', { type: 'boolean', description: 'Act as the ODD orchestrator even in a project without .odd/', default: false })
 
     let activeTask: string | undefined
-    const clientFor = (cwd: string, ctx: ExtensionToolContext): SubagentClient => {
+    const clientFor = (cwd: string, ctx: ExtensionToolContext, onUpdate?: (u: any) => void): SubagentClient => {
       const m = (ctx as { model?: { provider?: string; id?: string } }).model
       const defaultModel = m?.provider && m?.id ? `${m.provider}/${m.id}` : undefined
-      return opts.clientFactory ? opts.clientFactory({ cwd, defaultModel }) : createPiSessionClient({ cwd, defaultModel })
+      return opts.clientFactory
+        ? opts.clientFactory({ cwd, defaultModel })
+        : createPiSessionClient({ cwd, defaultModel, onProgress: onUpdate ? (line) => onUpdate({ content: [{ type: 'text', text: `[odd] ${line}` }], details: {} }) : undefined })
     }
 
     const projectOf = (ctx: { cwd: string }) => resolveProject(ctx.cwd, { override: opts.cwd, home: opts.home })
@@ -237,7 +239,7 @@ export function createOddExtension(opts: OddOptions = {}) {
       async execute(_id, params, signal, _onUpdate, ctx) {
         const cwd = await projectOf(ctx)
         const a = params as unknown as Args
-        const out = await run(a, { ctx, signal, cwd })
+        const out = await run(a, { ctx, signal, cwd, onUpdate: _onUpdate })
         if (typeof a.name === 'string' && a.name) track(a.name)
         return text(out)
       },
@@ -305,7 +307,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         const fm = (await readTask(r.cwd, a.name!, rootDir)).frontmatter
         assertSubagentsEnabled(cfg, fm.type)
         assertDispatchable(cfg, fm.phase, fm.type)
-        const client = clientFor(r.cwd, r.ctx)
+        const client = clientFor(r.cwd, r.ctx, r.onUpdate)
         return formatReport(await dispatchPhase({ client, exec: defaultExec, builtinDirs }, r.cwd, a.name!, abortable(r.signal), rootDir))
       })
 
@@ -316,7 +318,7 @@ export function createOddExtension(opts: OddOptions = {}) {
         await assertNotBlocked(r.cwd, a.name!)
         const cfg = await loadConfig(r.cwd, rootDir)
         assertSubagentsEnabled(cfg, (await readTask(r.cwd, a.name!, rootDir)).frontmatter.type)
-        const client = clientFor(r.cwd, r.ctx)
+        const client = clientFor(r.cwd, r.ctx, r.onUpdate)
         return formatDelegateReport(await delegateWork({ client, exec: defaultExec, builtinDirs }, r.cwd, a.name!, a.role!, a.order!, abortable(r.signal), rootDir))
       })
 

@@ -48,9 +48,9 @@ export function buildPacket(p: PacketInput): string {
     for (const s of p.extraSkills) out.push(`## ${s.name}\n\n${s.text.trim()}`)
   }
   out.push(
-    '# How to report\n\nDeliver your result ONLY through the structured output. Fields: ' +
+    '# How to report\n\nDeliver your result ONLY by calling the `submit_report` tool. Arguments are FLAT JSON fields: ' +
     Object.keys(REPORT_SCHEMA.properties).join(', ') +
-    '. Required: status, summary. Use verdict only for code-review and verify. The `value` you pass to structured_output must be a JSON object itself: not a string containing JSON, not an array, no code fences. Report only what you saw; never claim a test passed that you did not run.',
+    '. Required: status, summary. Use verdict only for code-review and verify. Do NOT wrap the fields in a `value` object and do NOT pass a JSON string: flat arguments only. Call submit_report exactly once, as your last action, alone in its turn — never as your answer in prose. Report only what you saw; never claim a test passed that you did not run.',
   )
   return out.join('\n\n') + '\n'
 }
