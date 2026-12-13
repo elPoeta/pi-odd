@@ -93,6 +93,8 @@ export interface OddConfig {
   version: number
   /** manual = ask the human between phases; auto = only for low-risk phases. */
   mode: 'manual' | 'auto'
+  /** Write .odd/debug.log (same effect as ODD_DEBUG=1; the env var wins when set). */
+  debug: boolean
   limits: { max_review_loops: number; max_step_retries: number; delegate_over_files: number; max_diff_chars: number }
   /** Ordered phases per task type. Each phase maps to a skill name. */
   workflows: Record<TaskType, string[]>
@@ -138,6 +140,7 @@ export const DEFAULT_SKILLS_PATHS = [
 export const DEFAULT_CONFIG: OddConfig = {
   version: 1,
   mode: 'manual',
+  debug: false,
   limits: { max_review_loops: 3, max_step_retries: 2, delegate_over_files: 3, max_diff_chars: 40000 },
   workflows: {
     plan: ['grill', 'to-tickets'],
@@ -170,6 +173,7 @@ export const DEFAULT_CONFIG: OddConfig = {
 export const DEFAULT_CONFIG_YAML = `# ODD configuration. Markdown task files are the source of truth.
 version: 1
 mode: manual            # manual | auto
+debug: false            # write .odd/debug.log (same as ODD_DEBUG=1; the env var wins when set)
 limits:
   max_review_loops: 3   # pair <-> code-review iterations before the task is blocked
   max_step_retries: 2   # failed retries per phase before the task is blocked
@@ -295,6 +299,7 @@ export function parseConfig(yamlText: string): OddConfig {
 }
 
 export function validateConfig(cfg: OddConfig): void {
+  if (typeof cfg.debug !== 'boolean') throw new Error('debug must be true or false')
   const allPhases = new Set<string>()
   for (const [type, phases] of Object.entries(cfg.workflows)) {
     if (!Array.isArray(phases) || phases.length === 0) throw new Error(`Workflow "${type}" must list at least one phase`)

@@ -175,8 +175,13 @@ exit code, stderr tail and last message in `stopReason`. Read it with `ODD_DEBUG
 
 Pi's TUI hides stderr, so the log goes to a **file**. Start Pi with the variable and read the file from another terminal:
 
+```yaml
+# .odd/config.yml
+debug: true                          # persistent, per project (override: ODD_DEBUG=0 to mute for one run)
+```
+
 ```bash
-ODD_DEBUG=1 pi                       # writes <project>/.odd/debug.log
+ODD_DEBUG=1 pi                       # or per-run, without touching .odd/config.yml (env var wins)
 tail -f .odd/debug.log               # in a second terminal, from the project folder
 ODD_DEBUG=1 ODD_DEBUG_FILE=/tmp/odd.log pi   # or choose the file
 ```
@@ -184,7 +189,7 @@ ODD_DEBUG=1 ODD_DEBUG_FILE=/tmp/odd.log pi   # or choose the file
 It records each spawn (full argv), one line per tool call with its arguments (`tool <task>: #3 bash $ npm test -- --run`),
 the outcome of each call (`#3 bash => ok in 12.4s`, or `FAIL`), `agent_settled` with turns and tool calls, retries and
 timeouts, and the final outcome. The tool also streams the same one-liners live while the child runs (`[odd] #3 bash $ npm
-test -- --run`). Nothing is written when `ODD_DEBUG` is unset. Add `.odd/debug.log` and `.odd/sessions/` to your `.gitignore`.
+test -- --run`). Nothing is written unless `debug: true` (or `ODD_DEBUG=1`). Add `.odd/debug.log` and `.odd/sessions/` to your `.gitignore`.
 
 Smoke test with a real model, in a scratch git repo:
 

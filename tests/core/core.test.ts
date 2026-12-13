@@ -70,6 +70,11 @@ describe('config', () => {
   it('rejects a dispatch entry that is not a phase', () => {
     expect(() => parseConfig('dispatch:\n  nope: {}\n')).toThrow(/not a phase/)
   })
+  it('debug flag parses and defaults to false', () => {
+    expect(parseConfig(DEFAULT_CONFIG_YAML).debug).toBe(false)
+    expect(parseConfig('debug: true\n').debug).toBe(true)
+    expect(() => parseConfig('debug: 1\n')).toThrow(/debug must be true or false/)
+  })
   it('subagents are on by default and can be switched off globally or per task type', () => {
     expect(parseConfig('').subagents).toEqual({ enabled: true, by_type: {}, phases: {} })
     expect(parseConfig('subagents:\n  enabled: false\n').subagents.enabled).toBe(false)
